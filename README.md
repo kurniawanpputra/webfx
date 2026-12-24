@@ -7,11 +7,11 @@ Maintained by **Kurniawan Pratama Putra**.
 ## Installation
 
 ```bash
-tar -xzf webfx-0.1.3-correlator.tar.gz
+git clone https://github.com/kurniawanpputra/webfx.git
 cd webfx
 ./install.sh
 webfx -v
-webfx --help
+webfx -h
 ```
 
 ## Uninstallation

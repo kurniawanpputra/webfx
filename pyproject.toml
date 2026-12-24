@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "webfx"
+version = "0.1.3"
+description = "Read-only Linux incident triage CLI for correlating Apache HTTP artifacts with socket snapshots and PCAP summaries"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [
+  { name = "Kurniawan Pratama Putra" }
+]
+dependencies = []
+
+[project.scripts]
+webfx = "webfx.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

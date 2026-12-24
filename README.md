@@ -30,9 +30,9 @@ webfx -h
 
 ```bash
 mkdir -p evidence_baseline evidence_incident runs/baseline runs/incident
-webfx import-stats --ss evidence_baseline/sockets_statistics.txt --pcap evidence_baseline/baseline.pcap --out evidence_baseline/stats.json
+webfx import-stats --ss evidence_baseline/socket_statistics.txt --pcap evidence_baseline/baseline.pcap --out evidence_baseline/stats.json
 webfx analyze --access evidence_baseline/access.log --error evidence_baseline/error.log --conf evidence_baseline/apache2.conf --pcap-summary evidence_baseline/stats.json --out runs/baseline
-webfx import-stats --ss evidence_incident/sockets_statistics.txt --pcap evidence_incident/incident.pcap --out evidence_incident/stats.json
+webfx import-stats --ss evidence_incident/socket_statistics.txt --pcap evidence_incident/incident.pcap --out evidence_incident/stats.json
 webfx analyze --access evidence_incident/access.log --error evidence_incident/error.log --conf evidence_incident/apache2.conf --pcap-summary evidence_incident/stats.json --out runs/incident
 webfx diff --run-a runs/baseline --run-b runs/incident
 ```

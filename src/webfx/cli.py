@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import re
@@ -16,6 +17,9 @@ from . import __author__, __version__
 
 
 def _read_text_safe(path: Path) -> str:
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
+            return f.read()
     return path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -390,7 +394,8 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
     signals: list[str] = []
 
     parsed_req = int(access.get("parsed_requests", 0) or 0)
-    err_5xx = int(error.get("level_counts", {}).get("error", 0) or 0) + int(access.get("error_5xx_count", 0) or 0)
+    http_5xx = int(access.get("error_5xx_count", 0) or 0)
+    error_log_errors = int(error.get("level_counts", {}).get("error", 0) or 0)
     top_ip_share = float(access.get("top_ip_share", 0.0) or 0.0)
     conf_flags = conf.get("risk_flags", [])
 
@@ -400,15 +405,19 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
     if top_ip_share >= 0.6 and parsed_req >= 100:
         score += 20
         signals.append("concentrated_source_ip")
-    if err_5xx >= 20:
+    if http_5xx >= 20:
         score += 15
-        signals.append("elevated_5xx_or_error_logs")
+        signals.append("elevated_http_5xx")
+    if error_log_errors >= 20:
+        score += 10
+        signals.append("elevated_error_log_entries")
     if "high_request_timeout" in conf_flags or "high_keepalive_timeout" in conf_flags:
         score += 10
         signals.append("slow_read_vulnerable_timeout_config")
 
     max_estab = 0
     max_time_wait = 0
+    max_syn_recv = 0
     max_syn_rate = 0.0
     max_pkt_rate = 0.0
 
@@ -417,10 +426,13 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
         sock = b.get("sockets") or {}
         estab = sock.get("estab")
         tw = sock.get("time_wait")
+        syn_recv = sock.get("syn_recv")
         if isinstance(estab, int):
             max_estab = max(max_estab, estab)
         if isinstance(tw, int):
             max_time_wait = max(max_time_wait, tw)
+        if isinstance(syn_recv, int):
+            max_syn_recv = max(max_syn_recv, syn_recv)
         p = b.get("pcap") or {}
         syn_r = p.get("syn_rate_per_sec")
         pkts = p.get("packets")
@@ -435,6 +447,8 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
             max_estab = sock["estab"]
         if isinstance(sock.get("time_wait"), int):
             max_time_wait = sock["time_wait"]
+        if isinstance(sock.get("syn_recv"), int):
+            max_syn_recv = sock["syn_recv"]
         pcap_meta = pcap_sum.get("pcap") or {}
         if isinstance(pcap_meta.get("syn_rate_per_sec"), (int, float)):
             max_syn_rate = float(pcap_meta["syn_rate_per_sec"])
@@ -445,6 +459,9 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
     if max_time_wait >= 150:
         score += 10
         signals.append("elevated_time_wait_sockets")
+    if max_syn_recv >= 50:
+        score += 20
+        signals.append("elevated_syn_recv_sockets")
     if max_syn_rate >= 50.0:
         score += 20
         signals.append("elevated_syn_rate")
@@ -467,6 +484,7 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
         "telemetry_peaks": {
             "max_established_tcp": max_estab,
             "max_time_wait_tcp": max_time_wait,
+            "max_syn_recv_tcp": max_syn_recv,
             "peak_syn_rate_per_sec": round(max_syn_rate, 4),
             "peak_pkt_rate_per_sec": round(max_pkt_rate, 4),
         },
@@ -531,6 +549,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
     access_info = summary["artifacts"].get("access_log", {})
     error_info = summary["artifacts"].get("error_log", {})
+    pcap_sum = summary["artifacts"].get("pcap_summary", {})
+    pcap_fmt = pcap_sum.get("pcap", {}).get("format") if isinstance(pcap_sum, dict) else None
+
     report_lines = [
         f"# webfx Triage Summary (v{__version__})",
         f"- Maintainer: {__author__}",
@@ -538,9 +559,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         f"- Signals: {', '.join(correlation['signals']) or 'none'}",
         f"- Access log lines: {access_info.get('total_lines', 0)} (parsed requests: {access_info.get('parsed_requests', 0)})",
         f"- Error log lines: {error_info.get('total_lines', 0)} (unparsed: {error_info.get('unparsed_count', 0)})",
-        f"- Peak TCP established: {correlation['telemetry_peaks']['max_established_tcp']} | TIME_WAIT: {correlation['telemetry_peaks']['max_time_wait_tcp']}",
+        f"- Peak TCP established: {correlation['telemetry_peaks']['max_established_tcp']} | TIME_WAIT: {correlation['telemetry_peaks']['max_time_wait_tcp']} | SYN_RECV: {correlation['telemetry_peaks']['max_syn_recv_tcp']}",
         f"- Peak SYN rate/sec: {correlation['telemetry_peaks']['peak_syn_rate_per_sec']} | Peak pkt rate/sec: {correlation['telemetry_peaks']['peak_pkt_rate_per_sec']}",
     ]
+    if pcap_fmt == "pcapng":
+        report_lines.append("- Warning: PCAP format is `pcapng`; packet rate telemetry was skipped in triage.")
     report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
     print(f"Analysis complete -> {summary_path} [{correlation['verdict']}, score={correlation['dos_score']}]")

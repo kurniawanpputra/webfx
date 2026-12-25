@@ -1,6 +1,9 @@
 from pathlib import Path
 import json
 import sys
+import os
+
+import pytest
 import struct
 # Prefer the source in this checkout over an older installed WebFX.
 _SRC = Path(__file__).resolve().parents[1] / "src"
@@ -10,17 +13,21 @@ if (_SRC / "webfx" / "cli.py").is_file() and str(_SRC) not in sys.path[:1]:
 from webfx.cli import main
 
 
+PACKET = bytes.fromhex(
+    "00112233445566778899aabb0800450000280001000040060000"
+    "c0a8010a0a000005c350005000000001000000005002200000000000"
+)
+HEADER = struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+RECORD = struct.pack("<IIII", 1766541000, 0, len(PACKET), len(PACKET)) + PACKET
+SECTION = struct.pack("<IIIHHqI", 0x0a0d0d0a, 28, 0x1a2b3c4d, 1, 0, -1, 28)
+INTERFACE = struct.pack("<IIHHII", 1, 20, 1, 0, 65535, 20)
+BLOCK = struct.pack("<IIIIIII", 6, 88, 0, 0, 1, 54, 54) + PACKET + bytes(2) + struct.pack("<I", 88)
+NG = SECTION + INTERFACE + BLOCK
+
+
 def _write_syn_pcap(tmp_path: Path) -> Path:
-    # Classic PCAP header + 1 Ethernet/IPv4/TCP SYN packet
-    ghdr = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
-    eth_ip_tcp_syn = bytes.fromhex(
-        "00112233445566778899aabb0800"
-        "450000280001000040060000c0a8010a0a000005"
-        "c350005000000001000000005002200000000000"
-    )
-    phdr = struct.pack("<IIII", 1766541000, 0, len(eth_ip_tcp_syn), len(eth_ip_tcp_syn))
     pcap_file = tmp_path / "cap.pcap"
-    pcap_file.write_bytes(ghdr + phdr + eth_ip_tcp_syn)
+    pcap_file.write_bytes(HEADER + RECORD)
     return pcap_file
 
 
@@ -69,7 +76,13 @@ def test_correlator_workflow(tmp_path: Path, capsys) -> None:
     capsys.readouterr()
     assert main(["diff", "--run-a", str(run_a), "--run-b", str(run_b)]) == 0
     diff_out = json.loads(capsys.readouterr().out)
-    assert diff_out["deltas"]["dos_score"] > 0
+    # Only run B has error.log. Socket measurements remain comparable.
+    assert diff_out["comparison_status"] == "partial"
+    assert diff_out["deltas"]["dos_score"] is None
+    assert diff_out["deltas"]["error_total_lines"] is None
+    assert "elevated_error_log_entries" in diff_out["unassessable_signals"]
+    assert "elevated_error_log_entries" not in diff_out["new_signals"]
+    assert "high_established_tcp_sockets" in diff_out["new_signals"]
 
 
 def test_top_n_offenders_and_diff_markdown(tmp_path: Path, capsys) -> None:
@@ -198,3 +211,333 @@ def test_analyze_socket_only_with_null_pcap(tmp_path: Path) -> None:
     report = (out / "report.md").read_text(encoding="utf-8")
     assert "Peak TCP established: 320" in report
     assert "Peak SYN rate" not in report
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"unknown", HEADER[:10], HEADER, HEADER + RECORD[:12],
+    HEADER + RECORD[:-1], HEADER + RECORD + RECORD[:-1], HEADER + RECORD + b"x",
+    HEADER[:4] + bytes(4) + HEADER[8:] + RECORD,
+    HEADER[:16] + bytes(4) + HEADER[20:] + RECORD,
+    HEADER + struct.pack("<IIII", 1, 0, 54, 53) + PACKET,
+    HEADER + struct.pack("<IIII", 1, 1000000, 54, 54) + PACKET,
+    HEADER + bytes(16), SECTION, NG[:-1], NG[:-4] + bytes(4), SECTION + BLOCK,
+    NG + BLOCK[:8], NG[:68] + struct.pack("<I", 60) + NG[72:],
+], ids=lambda b: f"capture-{len(b)}")
+def test_invalid_capture_preserves_output(tmp_path, capsys, data):
+    cap = tmp_path / "cap"
+    cap.write_bytes(data)
+    ss = tmp_path / "ss"
+    ss.write_text("Total: 90\nTCP: 40 (estab 10)\n")
+    out = tmp_path / "stats.json"
+    args = ["import-stats", "--pcap", str(cap), "--out", str(out)]
+    assert main(args) == 1
+    assert not out.exists()
+    out.write_bytes(b"original")
+    assert main(args + ["--force", "--ss", str(ss)]) == 1
+    assert out.read_bytes() == b"original" and cap.read_bytes() == data
+    assert "PCAP" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("order", ["<", ">"])
+@pytest.mark.parametrize("magic", [0xa1b2c3d4, 0xa1b23c4d])
+def test_snaplen_is_not_file_truncation(tmp_path, order, magic):
+    cap = tmp_path / "cap"
+    cap.write_bytes(struct.pack(order+"IHHiIII", magic, 2, 4, 0, 0, 54, 1)
+                    + struct.pack(order+"IIII", 1, 0, 54, 100) + PACKET)
+    out = tmp_path / "stats.json"
+    assert main(["import-stats", "--pcap", str(cap), "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["pcap"]["packets"] == 1
+
+
+def test_valid_pcapng_metadata(tmp_path):
+    cap = tmp_path / "cap"
+    cap.write_bytes(NG)
+    out = tmp_path / "stats.json"
+    assert main(["import-stats", "--pcap", str(cap), "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["pcap"]["format"] == "pcapng"
+
+
+def _make_run(folder, *, access=None, error=None, sockets=None, conf=None):
+    folder.mkdir()
+    args = ["analyze", "--out", str(folder)]
+    if access is not None:
+        log = folder / "access.log"
+        log.write_text(access, encoding="utf-8")
+        args.extend(["--access", str(log)])
+    if error is not None:
+        log = folder / "error.log"
+        log.write_text(error, encoding="utf-8")
+        args.extend(["--error", str(log)])
+    if sockets is not None:
+        stats = folder / "stats.json"
+        stats.write_text(json.dumps({"buckets": [{"sockets": sockets}]}), encoding="utf-8")
+        args.extend(["--pcap-summary", str(stats)])
+    if conf is not None:
+        config = folder / "apache2.conf"
+        config.write_text(conf, encoding="utf-8")
+        args.extend(["--conf", str(config)])
+    assert main(args) == 0
+    return folder
+
+
+def _compare_runs(capsys, a, b, fmt="json", expected=0):
+    capsys.readouterr()
+    assert main(["diff", "--run-a", str(a), "--run-b", str(b), "--format", fmt]) == expected
+    result = capsys.readouterr()
+    if expected:
+        assert "Invalid summary" in result.err and not result.out
+        return
+    text = result.out
+    return json.loads(text) if fmt == "json" else text
+
+
+_BUSY = '192.0.2.1 - - [24/Dec/2026:09:00:00 +0700] "GET / HTTP/1.1" 503 0\n' * 1200
+
+
+def test_missing_log_does_not_resolve_or_create_signals(tmp_path, capsys):
+    a = _make_run(tmp_path / "a", access=_BUSY, sockets={"estab": 10})
+    b = _make_run(tmp_path / "b", sockets={"estab": 10})
+    for left, right in ((a, b), (b, a)):
+        d = _compare_runs(capsys, left, right)
+        assert d["comparison_status"] == "partial"
+        assert d["new_signals"] == d["resolved_signals"] == []
+        assert d["deltas"]["dos_score"] is None
+        assert d["deltas"]["access_parsed_requests"] is None
+        assert set(d["unassessable_signals"]) == {
+            "high_http_request_volume", "concentrated_source_ip", "elevated_http_5xx"
+        }
+    md = _compare_runs(capsys, a, b, "md")
+    assert "Cannot assess change" in md and "| `dos_score` | N/A |" in md
+
+
+def test_disjoint_sources(tmp_path, capsys):
+    a = _make_run(tmp_path / "a", access=_BUSY)
+    b = _make_run(tmp_path / "b", sockets={"estab": 400})
+    d = _compare_runs(capsys, a, b)
+    assert d["comparison_status"] == "not_comparable"
+    assert d["new_signals"] is None and d["resolved_signals"] is None
+    assert all(value is None for value in d["deltas"].values())
+
+
+def test_excluded_log_preserves_shared_socket_change(tmp_path, capsys):
+    a = _make_run(tmp_path / "a", access=_BUSY, sockets={"estab": 10})
+    b = _make_run(tmp_path / "b", access="bad\n", sockets={"estab": 400})
+    d = _compare_runs(capsys, a, b)
+    assert d["new_signals"] == ["high_established_tcp_sockets"]
+    assert d["resolved_signals"] == []
+    assert d["deltas"]["access_total_lines"] is None
+
+
+def test_missing_field_versus_observed_zero(tmp_path, capsys):
+    a = _make_run(tmp_path / "a", sockets={"estab": 10, "syn_recv": 70})
+    b = _make_run(tmp_path / "b", sockets={"estab": 10})
+    c = _make_run(tmp_path / "c", sockets={"estab": 10, "syn_recv": 0})
+    missing = _compare_runs(capsys, a, b)
+    assert missing["resolved_signals"] == []
+    assert missing["deltas"]["dos_score"] is None
+    zero = _compare_runs(capsys, a, c)
+    assert zero["resolved_signals"] == ["elevated_syn_recv_sockets"]
+    assert zero["deltas"]["dos_score"] == -20
+
+
+def test_matched_runs_keep_numeric_deltas(tmp_path, capsys):
+    a = _make_run(tmp_path / "a", access=_BUSY[:_BUSY.index("\n")+1])
+    b = _make_run(tmp_path / "b", access=_BUSY)
+    d = _compare_runs(capsys, a, b)
+    assert d["comparison_status"] == "comparable"
+    assert d["deltas"]["dos_score"] == 60
+    assert d["deltas"]["access_parsed_requests"] == 1199
+    assert len(d["new_signals"]) == 3
+    assert _compare_runs(capsys, b, a)["resolved_signals"] == d["new_signals"]
+
+
+def test_missing_config_does_not_resolve_timeout(tmp_path, capsys):
+    a = _make_run(tmp_path / "a", access=_BUSY, conf="Timeout 120\n")
+    b = _make_run(tmp_path / "b", access=_BUSY)
+    d = _compare_runs(capsys, a, b)
+    assert d["resolved_signals"] == []
+    assert d["unassessable_signals"] == ["slow_read_vulnerable_timeout_config"]
+    assert d["deltas"]["dos_score"] is None
+
+
+def _access_records():
+    return [f'192.0.2.{i%100+1} - - [24/Dec/2026:09:00:00 +0700] "GET / HTTP/1.1" '
+            f'{503 if i < 20 else 200} 0\n' for i in range(1000)]
+
+
+@pytest.mark.parametrize("count", [1, 20])
+def test_partial_access_in_both_directions(tmp_path, capsys, count):
+    lines = _access_records()
+    a = _make_run(tmp_path / "a", access="".join(lines))
+    lines[:count] = ["example.org:443 " + line for line in lines[:count]]
+    b = _make_run(tmp_path / "b", access="".join(lines))
+    for left, right in ((a, b), (b, a)):
+        d = _compare_runs(capsys, left, right)
+        assert d["comparison_status"] == "not_comparable"
+        assert d["deltas"]["dos_score"] is None
+        assert d["new_signals"] is None and d["resolved_signals"] is None
+        assert set(d["unassessable_signals"]) == {"high_http_request_volume", "elevated_http_5xx"}
+        assert "partially parsed" in _compare_runs(capsys, left, right, "md")
+
+
+def test_partial_error_log_keeps_socket_change(tmp_path, capsys):
+    lines = ["[core:error] example\n"] * 20
+    a = _make_run(tmp_path / "a", error="".join(lines), sockets={"estab": 1})
+    b = _make_run(tmp_path / "b", error="".join(lines[:-1]) + "unknown\n", sockets={"estab": 400})
+    d = _compare_runs(capsys, a, b)
+    assert d["comparison_status"] == "partial"
+    assert d["new_signals"] == ["high_established_tcp_sockets"]
+    assert d["resolved_signals"] == []
+    assert d["unassessable_signals"] == ["elevated_error_log_entries"]
+    assert d["deltas"]["dos_score"] is None
+
+
+@pytest.mark.parametrize("path,value", [
+    ("artifacts.access_log", None), ("artifacts.access_log.total_lines", True),
+    ("artifacts.access_log.parsed_requests", -1), ("artifacts.access_log.unparsed_count", 10),
+    ("artifacts.access_log.status_counts", []), ("artifacts.access_log.error_5xx_count", 0),
+    ("artifacts.apache_conf", []), ("artifacts.pcap_summary", {"buckets": [None]}),
+    ("data_quality", None), ("data_quality.usable_sources", [[]]),
+    ("data_quality.evidence_status", "partial"), ("correlation.signals", []),
+    ("correlation.verdict", 7), ("correlation.dos_score", 0), ("correlation.dos_score", True),
+    ("correlation.dos_score", None), ("correlation", {}), ("tool", "other"),
+])
+def test_malformed_summary(tmp_path, capsys, path, value):
+    a = _make_run(tmp_path / "a", access="".join(_access_records()))
+    b = _make_run(tmp_path / "b", access="".join(_access_records()))
+    summary = b / "summary.json"
+    obj = json.loads(summary.read_text())
+    node = obj
+    *parents, key = path.split(".")
+    for name in parents:
+        node = node[name]
+    node[key] = value
+    summary.write_text(json.dumps(obj))
+    _compare_runs(capsys, a, b, expected=1)
+    _compare_runs(capsys, b, a, "md", expected=1)
+
+
+@pytest.mark.parametrize("prefix", [b'{"tool":"webfx",', b'{"bad":NaN,', b'{"bad":"\xff",'])
+def test_bad_json_encoding_and_keys(tmp_path, capsys, prefix):
+    a = _make_run(tmp_path / "a", access="".join(_access_records()))
+    b = _make_run(tmp_path / "b", access="".join(_access_records()))
+    path = b / "summary.json"
+    path.write_bytes(prefix + path.read_bytes()[1:])
+    _compare_runs(capsys, a, b, expected=1)
+
+
+def test_legacy_without_quality(tmp_path, capsys):
+    a = _make_run(tmp_path / "a", access="".join(_access_records()))
+    b = _make_run(tmp_path / "b", access="".join(_access_records()))
+    path = b / "summary.json"
+    data = json.loads(path.read_text())
+    del data["data_quality"]
+    path.write_text(json.dumps(data))
+    assert _compare_runs(capsys, a, b)["deltas"]["dos_score"] == 0
+
+
+@pytest.mark.parametrize("flag", ["--ss", "--pcap"])
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink", "parent", "relative"])
+def test_import_protects_each_input(tmp_path, capsys, flag, alias):
+    source_dir = tmp_path / "sources"
+    source_dir.mkdir()
+    ss = source_dir / "ss.txt"
+    ss.write_text("Total: 120\nTCP: 40 (estab 10, timewait 10)\n")
+    cap = _write_syn_pcap(source_dir)
+    evidence = [ss, cap]
+    before = [p.read_bytes() for p in evidence]
+    target = ss if flag == "--ss" else cap
+    out = tmp_path / "stats.json"
+    if alias == "direct":
+        out = target
+    elif alias == "symlink":
+        out.symlink_to(target)
+    elif alias == "hardlink":
+        os.link(target, out)
+    elif alias == "parent":
+        parent = tmp_path / "alias"
+        parent.symlink_to(source_dir, target_is_directory=True)
+        out = parent / target.name
+    else:
+        out = source_dir / ".." / source_dir.name / target.name
+    assert main(["import-stats", "--ss", str(ss), "--pcap", str(cap),
+                 "--out", str(out), "--force"]) == 1
+    assert "Error:" in capsys.readouterr().err
+    assert [p.read_bytes() for p in evidence] == before
+    assert out.samefile(target)
+
+
+@pytest.mark.parametrize("name", ["summary.json", "report.md"])
+@pytest.mark.parametrize("flag", ["--access", "--error", "--conf", "--pcap-summary"])
+@pytest.mark.parametrize("alias", ["direct", "hardlink", "symlink"])
+def test_analysis_preflights_all_outputs(tmp_path, capsys, flag, name, alias):
+    dest = tmp_path / name
+    sibling = tmp_path / ("report.md" if name == "summary.json" else "summary.json")
+    sibling.write_bytes(b"previous output")
+    source = dest if alias == "direct" else tmp_path / "input"
+    content = {"--access": _BUSY, "--error": "[core:error] sample\n",
+               "--conf": "Timeout 120\n",
+               "--pcap-summary": '{"buckets":[{"sockets":{"estab":40}}]}'}[flag]
+    source.write_bytes(content.encode())
+    if alias == "hardlink":
+        os.link(source, dest)
+    if alias == "symlink":
+        dest.symlink_to(source)
+    assert main(["analyze", flag, str(source), "--out", str(tmp_path), "--force"]) == 1
+    assert "Error:" in capsys.readouterr().err
+    assert source.read_bytes() == content.encode()
+    assert dest.samefile(source)
+    assert sibling.read_bytes() == b"previous output"
+
+
+def test_force_replaces_normal_outputs_only(tmp_path):
+    ss = tmp_path / "ss.txt"
+    stats = tmp_path / "stats.json"
+    ss.write_text("Total: 120\nTCP: 40 (estab 10, timewait 10)\n")
+    before = ss.read_bytes()
+    args = ["import-stats", "--ss", str(ss), "--out", str(stats)]
+    stats.write_bytes(b"old stats")
+    assert main(args) == 1
+    assert stats.read_bytes() == b"old stats"
+    assert main(args + ["--force"]) == 0
+    assert ss.read_bytes() == before
+    stats_before = stats.read_bytes()
+    for name in ("summary.json", "report.md"):
+        (tmp_path / name).write_bytes(b"previous")
+    args = ["analyze", "--pcap-summary", str(stats), "--out", str(tmp_path)]
+    assert main(args) == 1
+    assert main(args + ["--force"]) == 0
+    assert stats.read_bytes() == stats_before
+    assert json.loads((tmp_path / "summary.json").read_text())["tool"] == "webfx"
+    assert "Peak TCP established: 10" in (tmp_path / "report.md").read_text()
+
+
+def test_reject_linked_report_pair(tmp_path):
+    a, b = tmp_path / "summary.json", tmp_path / "report.md"
+    a.write_bytes(b"previous")
+    os.link(a, b)
+    log = tmp_path / "access.log"
+    log.write_text(_BUSY)
+    assert main(["analyze", "--access", str(log), "--out", str(tmp_path), "--force"]) == 1
+    assert a.samefile(b) and a.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("extra", [[], ["--force"]])
+def test_reject_dangling_output_link(tmp_path, extra):
+    ss = tmp_path / "ss.txt"
+    ss.write_text("Total: 100\nTCP: 20 (estab 10)\n")
+    out = tmp_path / "stats.json"
+    target = tmp_path / "absent"
+    out.symlink_to(target)
+    assert main(["import-stats", "--ss", str(ss), "--out", str(out), *extra]) == 1
+    assert out.is_symlink() and not target.exists()
+
+
+def test_input_symlink_to_regular_output(tmp_path):
+    dest = tmp_path / "stats.json"
+    source = tmp_path / "ss.txt"
+    dest.write_bytes(b"Total: 100\nTCP: 20 (estab 10)\n")
+    source.symlink_to(dest)
+    before = dest.read_bytes()
+    assert main(["import-stats", "--ss", str(source), "--out", str(dest), "--force"]) == 1
+    assert source.read_bytes() == before

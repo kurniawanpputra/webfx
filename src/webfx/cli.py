@@ -12,6 +12,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from . import __author__, __version__
@@ -32,14 +33,21 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _parse_pcap_classic(path: Path, magic_hex: str) -> dict[str, Any]:
-    data = path.read_bytes()
-    if len(data) < 24:
-        return {"packets": 0, "bytes": len(data), "buckets": []}
+# Classic PCAP byte order and timestamp units per second.
+_PCAP_TYPES = {
+    "d4c3b2a1": ("<", 1_000_000), "a1b2c3d4": (">", 1_000_000),
+    "4d3cb2a1": ("<", 1_000_000_000), "a1b23c4d": (">", 1_000_000_000),
+}
 
-    endian = "<" if magic_hex in {"d4c3b2a1", "4d3cb2a1"} else ">"
-    nano = magic_hex in {"4d3cb2a1", "3c4d5e6f"}
-    _, _, _, _, _, snaplen, _ = struct.unpack(endian + "IHHiIII", data[:24])
+
+def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
+    if len(data) < 24:
+        raise ValueError("Truncated PCAP global header.")
+    endian, units = _PCAP_TYPES[magic_hex]
+    _, major, minor, _, _, snaplen, link = struct.unpack_from(endian + "IHHiIII", data)
+    if (major, minor) != (2, 4) or not snaplen:
+        raise ValueError("Expected classic PCAP 2.4 with a positive snap length.")
+    ethernet = (link & 0xffff) == 1
 
     offset = 24
     total_packets = 0
@@ -49,15 +57,19 @@ def _parse_pcap_classic(path: Path, magic_hex: str) -> dict[str, Any]:
     min_ts: float | None = None
     max_ts: float | None = None
 
-    while offset + 16 <= len(data):
+    while offset < len(data):
+        if len(data) - offset < 16:
+            raise ValueError(f"Truncated PCAP record header at byte {offset}.")
         ts_sec, ts_sub, incl_len, orig_len = struct.unpack(endian + "IIII", data[offset : offset + 16])
         offset += 16
+        if ts_sub >= units or not 0 < incl_len <= min(snaplen, orig_len):
+            raise ValueError(f"Invalid PCAP record at byte {offset - 16}.")
         if offset + incl_len > len(data):
-            break
+            raise ValueError(f"Truncated PCAP packet at byte {offset}.")
         pkt = data[offset : offset + incl_len]
         offset += incl_len
 
-        ts = ts_sec + (ts_sub / 1e9 if nano else ts_sub / 1e6)
+        ts = ts_sec + (ts_sub / units)
         if min_ts is None or ts < min_ts:
             min_ts = ts
         if max_ts is None or ts > max_ts:
@@ -67,7 +79,7 @@ def _parse_pcap_classic(path: Path, magic_hex: str) -> dict[str, Any]:
         total_bytes += orig_len
 
         is_syn = False
-        if len(pkt) >= 14:
+        if ethernet and len(pkt) >= 14:
             eth_type = struct.unpack("!H", pkt[12:14])[0]
             ip_off = 14
             if eth_type == 0x8100 and len(pkt) >= 18:
@@ -99,6 +111,8 @@ def _parse_pcap_classic(path: Path, magic_hex: str) -> dict[str, Any]:
         if is_syn:
             b["syn_count"] += 1
 
+    if not total_packets:
+        raise ValueError("PCAP contains no packet records.")
     buckets = []
     for k in sorted(buckets_map.keys()):
         b = buckets_map[k]
@@ -109,7 +123,7 @@ def _parse_pcap_classic(path: Path, magic_hex: str) -> dict[str, Any]:
                 "pcap": {
                     "packets": b["packets"],
                     "bytes": b["bytes"],
-                    "syn_rate_per_sec": round(b["syn_count"] / 60.0, 4),
+                    "syn_rate_per_sec": round(b["syn_count"] / 60.0, 4) if ethernet else None,
                     "new_conn_rate_per_sec": round(b["packets"] / 60.0, 4),
                     "retrans_rate_per_sec": None,
                 },
@@ -123,8 +137,8 @@ def _parse_pcap_classic(path: Path, magic_hex: str) -> dict[str, Any]:
         "snaplen": snaplen,
         "packets": total_packets,
         "bytes": total_bytes,
-        "syn_packets": syn_packets,
-        "syn_rate_per_sec": round(syn_packets / duration, 4),
+        "syn_packets": syn_packets if ethernet else None,
+        "syn_rate_per_sec": round(syn_packets / duration, 4) if ethernet else None,
         "buckets": buckets,
     }
 
@@ -171,26 +185,123 @@ def _parse_ss_summary(path: Path) -> dict[str, Any]:
     }
 
 
+def _validate_pcapng(data: bytes) -> None:
+    """Check framing and packet extents. PCAPNG remains metadata-only."""
+    offset = packets = 0
+    endian = None
+    interfaces: list[int] = []
+    section_end = None
+    while offset < len(data):
+        if len(data) - offset < 12:
+            raise ValueError("Truncated PCAPNG block header.")
+        if data[offset:offset+4] == b"\x0a\x0d\x0d\x0a":
+            if section_end is not None and section_end != offset:
+                raise ValueError("Invalid PCAPNG section length.")
+            endian = {"4d3c2b1a": "<", "1a2b3c4d": ">"}.get(data[offset+8:offset+12].hex())
+            interfaces.clear()
+        if not endian:
+            raise ValueError("Invalid PCAPNG byte order.")
+        kind, size = struct.unpack_from(endian + "II", data, offset)
+        end = offset + size
+        if size < 12 or size % 4 or end > len(data):
+            raise ValueError("Invalid or truncated PCAPNG block.")
+        if struct.unpack_from(endian + "I", data, end-4)[0] != size:
+            raise ValueError("Mismatched PCAPNG block lengths.")
+        if kind == 0x0a0d0d0a:
+            if size < 28:
+                raise ValueError("Short PCAPNG section.")
+            major, _, length = struct.unpack_from(endian + "HHq", data, offset+12)
+            if major != 1 or length < -1:
+                raise ValueError("Unsupported PCAPNG section.")
+            section_end = None if length == -1 else end + length
+        elif kind == 1:
+            if size < 20:
+                raise ValueError("Short PCAPNG interface block.")
+            interfaces.append(struct.unpack_from(endian + "I", data, offset+12)[0])
+        elif kind in (2, 3, 6):
+            simple = kind == 3
+            fixed = 16 if simple else 32
+            if size < fixed or not interfaces:
+                raise ValueError("Invalid PCAPNG packet block.")
+            if simple:
+                original = struct.unpack_from(endian + "I", data, offset+8)[0]
+                index, captured = 0, min(original, interfaces[0] or original)
+            else:
+                index = struct.unpack_from(endian + ("H" if kind == 2 else "I"), data, offset+8)[0]
+                captured, original = struct.unpack_from(endian + "II", data, offset+20)
+            required = fixed + ((captured + 3) & ~3)
+            if (index >= len(interfaces) or not 0 < captured <= original
+                    or captured > (interfaces[index] or original)
+                    or required > size or (simple and required != size)):
+                raise ValueError("Invalid PCAPNG captured length or interface.")
+            packets += 1
+        offset = end
+    if not packets or section_end not in (None, offset):
+        raise ValueError("Empty or incomplete PCAPNG capture.")
+
+
 def _inspect_pcap(path: Path) -> dict[str, Any]:
-    stat_info = path.stat()
-    header = path.read_bytes()[:24]
-    magic_hex = header[:4].hex()
-    pcap_type = "unknown"
+    data = path.read_bytes()
+    magic_hex = data[:4].hex()
     parsed: dict[str, Any] = {}
-    if magic_hex in {"d4c3b2a1", "a1b2c3d4", "3c4d5e6f", "4d3cb2a1"}:
+    if magic_hex in _PCAP_TYPES:
         pcap_type = "pcap-classic"
-        parsed = _parse_pcap_classic(path, magic_hex)
+        parsed = _parse_pcap_classic(data, magic_hex)
     elif magic_hex == "0a0d0d0a":
+        _validate_pcapng(data)
         pcap_type = "pcapng"
+    else:
+        raise ValueError("Invalid or unsupported PCAP magic number.")
 
     info: dict[str, Any] = {
         "file": str(path),
-        "size_bytes": stat_info.st_size,
+        "size_bytes": len(data),
         "format": pcap_type,
         "magic_hex": magic_hex,
     }
     info.update(parsed)
     return info
+
+
+def _check_outputs(inputs: list[Path], outputs: list[Path], force: bool) -> None:
+    """Validate all destinations before writing any part of a run."""
+    seen: list[Path] = []
+    for dest in outputs:
+        if dest.is_symlink():
+            raise ValueError(f"Refusing symbolic link as output: {dest}")
+        if dest.exists():
+            if not dest.is_file():
+                raise ValueError(f"Output must be a regular file: {dest}")
+            for source in inputs:
+                # Compare filesystem identities, including hard links and aliases.
+                if dest.samefile(source):
+                    raise ValueError(f"Output {dest} refers to input evidence {source}")
+            if any(dest.samefile(other) for other in seen):
+                raise ValueError(f"Output files refer to the same file: {dest}")
+            seen.append(dest)
+            if not force:
+                raise ValueError(f"Output already exists: {dest} (use --force to overwrite)")
+
+
+def _write_output(dest: Path, text: str, force: bool) -> None:
+    """Never truncate an existing inode. Replace only the destination entry."""
+    if not force:
+        with dest.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+        return
+
+    # Stay on the same filesystem so replacement is atomic for this file.
+    temp = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=dest.parent, delete=False
+        ) as stream:
+            temp = Path(stream.name)
+            stream.write(text)
+        temp.replace(dest)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def cmd_import_stats(args: argparse.Namespace) -> int:
@@ -276,12 +387,10 @@ def cmd_import_stats(args: argparse.Namespace) -> int:
     payload["buckets"] = buckets
 
     out_path = Path(args.out)
-    if out_path.exists() and not args.force:
-        print(f"Error: output file already exists: {out_path} (use --force to overwrite)", file=sys.stderr)
-        return 1
-
+    inputs = [Path(name) for name in (args.ss, args.pcap) if name]
+    _check_outputs(inputs, [out_path], args.force)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _write_output(out_path, json.dumps(payload, indent=2) + "\n", args.force)
     print(f"Wrote stats summary -> {out_path}")
     return 0
 
@@ -430,57 +539,38 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
         score += 10
         signals.append("slow_read_vulnerable_timeout_config")
 
-    max_estab = 0
-    max_time_wait = 0
-    max_syn_recv = 0
-    max_syn_rate = 0.0
-    max_pkt_rate = 0.0
+    # Only observed values participate in a peak. Zero is a real measurement.
+    buckets = pcap_sum.get("buckets") or []
+    sockets = [(b.get("sockets") or {}) for b in buckets]
+    captures = [(b.get("pcap") or {}) for b in buckets]
+    if not buckets:
+        sockets = [(pcap_sum.get("socket_statistics") or {}).get("tcp") or {}]
+        captures = [pcap_sum.get("pcap") or {}]
 
-    buckets = pcap_sum.get("buckets", []) if isinstance(pcap_sum, dict) else []
-    for b in buckets:
-        sock = b.get("sockets") or {}
-        estab = sock.get("estab")
-        tw = sock.get("time_wait")
-        syn_recv = sock.get("syn_recv")
-        if isinstance(estab, int):
-            max_estab = max(max_estab, estab)
-        if isinstance(tw, int):
-            max_time_wait = max(max_time_wait, tw)
-        if isinstance(syn_recv, int):
-            max_syn_recv = max(max_syn_recv, syn_recv)
-        p = b.get("pcap") or {}
-        syn_r = p.get("syn_rate_per_sec")
-        pkts = p.get("packets")
-        if isinstance(syn_r, (int, float)):
-            max_syn_rate = max(max_syn_rate, float(syn_r))
-        if isinstance(pkts, int):
-            max_pkt_rate = max(max_pkt_rate, pkts / 60.0)
+    def peak(rows: list[dict[str, Any]], field: str) -> int | float | None:
+        return max((row[field] for row in rows if row.get(field) is not None), default=None)
 
-    if not buckets and isinstance(pcap_sum, dict):
-        sock = (pcap_sum.get("socket_statistics") or {}).get("tcp") or {}
-        if isinstance(sock.get("estab"), int):
-            max_estab = sock["estab"]
-        if isinstance(sock.get("time_wait"), int):
-            max_time_wait = sock["time_wait"]
-        if isinstance(sock.get("syn_recv"), int):
-            max_syn_recv = sock["syn_recv"]
-        pcap_meta = pcap_sum.get("pcap") or {}
-        if isinstance(pcap_meta.get("syn_rate_per_sec"), (int, float)):
-            max_syn_rate = float(pcap_meta["syn_rate_per_sec"])
+    max_estab = peak(sockets, "estab")
+    max_time_wait = peak(sockets, "time_wait")
+    max_syn_recv = peak(sockets, "syn_recv")
+    max_syn_rate = peak(captures, "syn_rate_per_sec")
+    # The whole-file packet count has no fixed duration. Only buckets span 60 s.
+    packet_count = peak(captures, "packets") if buckets else None
+    max_pkt_rate = packet_count / 60.0 if packet_count is not None else None
 
-    if max_estab >= 300:
+    if max_estab is not None and max_estab >= 300:
         score += 20
         signals.append("high_established_tcp_sockets")
-    if max_time_wait >= 150:
+    if max_time_wait is not None and max_time_wait >= 150:
         score += 10
         signals.append("elevated_time_wait_sockets")
-    if max_syn_recv >= 50:
+    if max_syn_recv is not None and max_syn_recv >= 50:
         score += 20
         signals.append("elevated_syn_recv_sockets")
-    if max_syn_rate >= 50.0:
+    if max_syn_rate is not None and max_syn_rate >= 50.0:
         score += 20
         signals.append("elevated_syn_rate")
-    if max_pkt_rate >= 250.0:
+    if max_pkt_rate is not None and max_pkt_rate >= 250.0:
         score += 10
         signals.append("high_packet_rate")
 
@@ -500,8 +590,8 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
             "max_established_tcp": max_estab,
             "max_time_wait_tcp": max_time_wait,
             "max_syn_recv_tcp": max_syn_recv,
-            "peak_syn_rate_per_sec": round(max_syn_rate, 4),
-            "peak_pkt_rate_per_sec": round(max_pkt_rate, 4),
+            "peak_syn_rate_per_sec": round(max_syn_rate, 4) if max_syn_rate is not None else None,
+            "peak_pkt_rate_per_sec": round(max_pkt_rate, 4) if max_pkt_rate is not None else None,
         },
     }
 
@@ -660,6 +750,21 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
             "logs": logs, "warnings": warnings}
 
 
+def _score_evidence(artifacts, quality):
+    status = quality["evidence_status"]
+    # Keep the raw evidence and parse diagnostics in summary.json.
+    eligible_artifacts = artifacts.copy()
+    for name, info in quality["logs"].items():
+        if not info["eligible_for_scoring"]:
+            eligible_artifacts.pop(name)
+    if status == "insufficient_evidence":
+        correlation = _compute_dos_correlation({})
+        correlation.update(dos_score=None, verdict="insufficient evidence")
+    else:
+        correlation = _compute_dos_correlation(eligible_artifacts)
+    return eligible_artifacts, correlation
+
+
 def _display(value: Any) -> str:
     return "N/A" if value is None else str(value)
 
@@ -683,8 +788,17 @@ def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
         lines.append(f"| `{key}` | {_display(deltas[key])} |")
 
     lines.append("")
+    lines.append(f"- Comparison: {diff_data['comparison_status']}")
+    if diff_data["incomplete_logs"]:
+        lines.append("- Skipped comparisons for partially parsed logs: " +
+                     ", ".join(diff_data["incomplete_logs"]))
+    if deltas["dos_score"] is None:
+        lines.append("- Score delta unavailable: the runs lack matching usable evidence.")
+    if diff_data["unassessable_signals"]:
+        skipped = ", ".join(f"`{s}`" for s in diff_data["unassessable_signals"])
+        lines.append(f"- Cannot assess change: {skipped}")
     if new_signals is None:
-        lines.append("- Signal comparison unavailable: insufficient evidence.")
+        lines.append("- Signal comparison unavailable: no shared usable activity evidence.")
         return "\n".join(lines) + "\n"
     lines.append("- New signals: " + (", ".join(f"`{s}`" for s in new_signals) if new_signals else "_none_"))
     lines.append("- Resolved signals: " + (", ".join(f"`{s}`" for s in resolved_signals) if resolved_signals else "_none_"))
@@ -703,11 +817,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     summary_path = out_dir / "summary.json"
     report_path = out_dir / "report.md"
 
-    if (summary_path.exists() or report_path.exists()) and not args.force:
-        print(f"Error: output already exists in {out_dir} (use --force to overwrite)", file=sys.stderr)
-        return 1
-
-
+    inputs = [
+        Path(name) for name in (args.access, args.error, args.conf, args.pcap_summary) if name
+    ]
+    _check_outputs(inputs, [summary_path, report_path], args.force)
 
     summary: dict[str, Any] = {
         "tool": "webfx",
@@ -747,16 +860,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     quality = _assess_evidence(summary["artifacts"])
     summary["data_quality"] = quality
     status = quality["evidence_status"]
-    # Keep the raw evidence and parse diagnostics in summary.json.
-    eligible_artifacts = summary["artifacts"].copy()
-    for name, info in quality["logs"].items():
-        if not info["eligible_for_scoring"]:
-            eligible_artifacts.pop(name)
-    if status == "insufficient_evidence":
-        correlation = {"dos_score": None, "verdict": "insufficient evidence",
-                       "signals": [], "telemetry_peaks": {}}
-    else:
-        correlation = _compute_dos_correlation(eligible_artifacts)
+    eligible_artifacts, correlation = _score_evidence(summary["artifacts"], quality)
     score = correlation["dos_score"]
     score_text = "N/A" if score is None else f"{score}/100"
     summary["correlation"] = correlation
@@ -769,9 +873,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     unparsed_access = summary["artifacts"].get("access_log", {}).get("unparsed_sample", [])
     summary["unparsed_error_lines"] = unparsed_errors
     summary["unparsed_access_lines"] = unparsed_access
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     access_info = summary["artifacts"].get("access_log", {})
     error_info = summary["artifacts"].get("error_log", {})
@@ -788,28 +889,177 @@ def cmd_analyze(args: argparse.Namespace) -> int:
           for name, info in quality["logs"].items()],
         f"- Verdict: **{correlation['verdict']}** (score: {score_text})",
         f"- Signals: {', '.join(correlation['signals']) or 'none'}",
-        f"- Access log lines: {access_info.get('total_lines', 0)} (parsed requests: {access_info.get('parsed_requests', 0)})",
-        f"- Error log lines: {error_info.get('total_lines', 0)} (unparsed: {error_info.get('unparsed_count', 0)})",
+        f"- Access log lines: {_display(access_info.get('total_lines'))} (parsed requests: {_display(access_info.get('parsed_requests'))})",
+        f"- Error log lines: {_display(error_info.get('total_lines'))} (unparsed: {_display(error_info.get('unparsed_count'))})",
     ]
     peaks = correlation["telemetry_peaks"]
     if "sockets" in quality["usable_sources"]:
         report_lines.append(
-            f"- Peak TCP established: {peaks['max_established_tcp']} | "
-            f"TIME_WAIT: {peaks['max_time_wait_tcp']} | SYN_RECV: {peaks['max_syn_recv_tcp']}"
+            f"- Peak TCP established: {_display(peaks['max_established_tcp'])} | "
+            f"TIME_WAIT: {_display(peaks['max_time_wait_tcp'])} | SYN_RECV: {_display(peaks['max_syn_recv_tcp'])}"
         )
     if "pcap" in quality["usable_sources"]:
         report_lines.append(
-            f"- Peak SYN rate/sec: {peaks['peak_syn_rate_per_sec']} | "
-            f"Peak pkt rate/sec: {peaks['peak_pkt_rate_per_sec']}"
+            f"- Peak SYN rate/sec: {_display(peaks['peak_syn_rate_per_sec'])} | "
+            f"Peak pkt rate/sec: {_display(peaks['peak_pkt_rate_per_sec'])}"
         )
     if pcap_fmt == "pcapng":
         report_lines.append("- Warning: PCAP format is `pcapng`; packet rate telemetry was skipped in triage.")
     report_lines.append("")
     report_lines.extend(_render_top_offenders_markdown(top_offenders, top_n=top_n))
-    report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_output(summary_path, json.dumps(summary, indent=2) + "\n", args.force)
+    _write_output(report_path, "\n".join(report_lines) + "\n", args.force)
 
     print(f"Analysis complete -> {summary_path} [{correlation['verdict']}, score={score_text}, evidence={status}]")
     return 0
+
+
+def _observable_signals(artifacts: dict[str, Any], quality: dict[str, Any]) -> set[str]:
+    """Return rules we can evaluate, whether or not they fired."""
+    if quality["evidence_status"] == "insufficient_evidence":
+        return set()
+    sources = set(quality["usable_sources"])
+    rules = set()
+    if "access_log" in sources:
+        rules.update(("high_http_request_volume", "concentrated_source_ip", "elevated_http_5xx"))
+    if "error_log" in sources:
+        rules.add("elevated_error_log_entries")
+
+    # Inspect original measurements for compatibility with older zero-filled summaries.
+    stats = artifacts.get("pcap_summary", {})
+    buckets = stats.get("buckets") or []
+    sockets = [b.get("sockets") or {} for b in buckets]
+    captures = [b.get("pcap") or {} for b in buckets]
+    if not buckets:
+        sockets = [(stats.get("socket_statistics") or {}).get("tcp") or {}]
+        captures = [stats.get("pcap") or {}]
+    if "sockets" in sources:
+        for field, signal in (
+            ("estab", "high_established_tcp_sockets"),
+            ("time_wait", "elevated_time_wait_sockets"),
+            ("syn_recv", "elevated_syn_recv_sockets"),
+        ):
+            if any(row.get(field) is not None for row in sockets):
+                rules.add(signal)
+    if "pcap" in sources:
+        if any(row.get("syn_rate_per_sec") is not None for row in captures):
+            rules.add("elevated_syn_rate")
+        if buckets and any(row.get("packets") is not None for row in captures):
+            rules.add("high_packet_rate")
+    return rules
+
+
+def _timeout_fields(artifacts: dict[str, Any]) -> set[str]:
+    directives = artifacts.get("apache_conf", {}).get("directives", {})
+    fields = set()
+    for name in ("Timeout", "KeepAliveTimeout"):
+        try:
+            float(directives.get(name))
+        except (TypeError, ValueError):
+            continue
+        fields.add(name)
+    return fields
+
+
+def _count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Expected a nonnegative integer count.")
+    return value
+
+
+def _validate_log(log, access):
+    parsed = _count(log["parsed_requests" if access else "parsed_lines"])
+    if parsed + _count(log["unparsed_count"]) > _count(log["total_lines"]):
+        raise ValueError("Inconsistent log totals.")
+    counts = log["status_counts" if access else "level_counts"]
+    if not isinstance(counts, dict) or sum(_count(n) for n in counts.values()) != parsed:
+        raise ValueError("Inconsistent parsed record counts.")
+    if access:
+        errors = sum(n for key, n in counts.items() if key.startswith("5"))
+        share = log["top_ip_share"]
+        if (_count(log["error_5xx_count"]) != errors or type(share) not in (float, int)
+                or not 0 <= share <= 1):
+            raise ValueError("Invalid access log metrics.")
+
+
+def _diff_run(data: dict[str, Any]):
+    artifacts = data["artifacts"]
+    corr = data["correlation"]
+    known = {"access_log", "error_log", "apache_conf", "pcap_summary"}
+    if (data.get("tool") != "webfx" or not isinstance(artifacts, dict)
+            or not known.intersection(artifacts) or not isinstance(corr, dict)):
+        raise ValueError("Expected a WebFX analysis summary.")
+    for name in known.intersection(artifacts):
+        if not isinstance(artifacts[name], dict):
+            raise ValueError(f"Invalid {name} object.")
+        if name in ("access_log", "error_log"):
+            _validate_log(artifacts[name], name == "access_log")
+    if "apache_conf" in artifacts:
+        config = artifacts["apache_conf"]
+        if (not isinstance(config["directives"], dict)
+                or not isinstance(config["risk_flags"], list)
+                or not all(isinstance(x, str) for x in config["risk_flags"])):
+            raise ValueError("Invalid Apache configuration summary.")
+    quality = _assess_evidence(artifacts)
+    # Older summaries omit data_quality. Never trust supplied eligibility blindly.
+    if "data_quality" in data:
+        saved = data["data_quality"]
+        if not isinstance(saved, dict) or any(
+            json.dumps(saved[k], sort_keys=True) != json.dumps(quality[k], sort_keys=True)
+            for k in ("evidence_status", "usable_sources", "logs", "minimum_log_coverage_pct")
+        ):
+            raise ValueError("Evidence quality does not match the recorded artifacts.")
+    status = quality["evidence_status"]
+    score = corr["dos_score"]
+    signals = corr["signals"]
+    _, expected = _score_evidence(artifacts, quality)
+    if ((score is not None and type(score) is not int) or score != expected["dos_score"]
+            or corr["verdict"] != expected["verdict"] or not isinstance(signals, list)
+            or not all(isinstance(x, str) for x in signals)
+            or sorted(signals) != sorted(expected["signals"])):
+        raise ValueError("Inconsistent score, verdict or signals. Regenerate the summary.")
+    rules = _observable_signals(artifacts, quality)
+    fields = _timeout_fields(artifacts)
+    if status == "insufficient_evidence" or score is None or not rules:
+        status, score, signals, rules, fields = "insufficient_evidence", None, [], set(), set()
+    access = artifacts.get("access_log", {})
+    error = artifacts.get("error_log", {})
+    metrics = {
+        "evidence_status": status,
+        "access_total_lines": access.get("total_lines"),
+        "access_parsed_requests": access.get("parsed_requests"),
+        "error_total_lines": error.get("total_lines"),
+        "dos_score": score,
+        "verdict": corr.get("verdict", "unknown") if score is not None else "insufficient evidence",
+    }
+    incomplete = {name for name, info in quality["logs"].items()
+                  if info["eligible_for_scoring"] and info["unparsed_lines"]}
+    return metrics, rules, fields, set(signals), incomplete
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _invalid_number(token):
+    raise ValueError(f"Non-finite JSON value: {token}")
+
+
+def _load_run(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields,
+                          parse_constant=_invalid_number)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a summary object.")
+        return _diff_run(data)
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError(f"Invalid summary {path}: {exc}") from exc
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
@@ -822,34 +1072,30 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print("Error: both --run-a and --run-b must contain summary.json.", file=sys.stderr)
         return 1
 
-    sum_a = json.loads(_read_text_safe(sum_a_path))
-    sum_b = json.loads(_read_text_safe(sum_b_path))
+    a, rules_a, fields_a, sig_a, missing_a = _load_run(sum_a_path)
+    b, rules_b, fields_b, sig_b, missing_b = _load_run(sum_b_path)
+    shared = rules_a & rules_b
+    # A skipped line on either side can hide a threshold crossing.
+    incomplete = missing_a | missing_b
+    if "access_log" in incomplete:
+        shared.difference_update(("high_http_request_volume", "concentrated_source_ip",
+                                  "elevated_http_5xx"))
+    if "error_log" in incomplete:
+        shared.discard("elevated_error_log_entries")
+    # A configuration match alone cannot establish comparable traffic.
+    comparable = bool(shared)
+    if comparable and fields_a and fields_a == fields_b:
+        shared.add("slow_read_vulnerable_timeout_config")
+    changed = sig_a ^ sig_b
+    excluded = sorted(changed - shared)
+    same_basis = (comparable and not incomplete and rules_a == rules_b and fields_a == fields_b
+                  and not (sig_a | sig_b) - shared)
+    status = "comparable" if same_basis else "partial" if comparable else "not_comparable"
 
-    statuses = []
-    for data in (sum_a, sum_b):
-        if not isinstance(data, dict) or not isinstance(data.get("artifacts"), dict):
-            raise ValueError("Invalid summary artifacts.")
-        corr = data.get("correlation")
-        if not isinstance(corr, dict) or "dos_score" not in corr:
-            raise ValueError("Missing correlation score.")
-        quality = data.get("data_quality")
-        if quality is None:
-            quality = _assess_evidence(data["artifacts"])
-        status = quality["evidence_status"]
-        if status == "insufficient_evidence" or corr["dos_score"] is None:
-            status = "insufficient_evidence"
-            corr.update(dos_score=None, verdict="insufficient evidence", signals=[])
-        statuses.append(status)
-    comparable = "insufficient_evidence" not in statuses
-    acc_a = sum_a.get("artifacts", {}).get("access_log", {})
-    acc_b = sum_b.get("artifacts", {}).get("access_log", {})
-    err_a = sum_a.get("artifacts", {}).get("error_log", {})
-    err_b = sum_b.get("artifacts", {}).get("error_log", {})
-    corr_a = sum_a.get("correlation", {})
-    corr_b = sum_b.get("correlation", {})
-
-    sig_a = set(corr_a.get("signals", []))
-    sig_b = set(corr_b.get("signals", []))
+    def delta(key: str, rule: str) -> int | None:
+        if rule not in shared or a[key] is None or b[key] is None:
+            return None
+        return b[key] - a[key]
 
     diff_data = {
         "tool": "webfx",
@@ -857,30 +1103,20 @@ def cmd_diff(args: argparse.Namespace) -> int:
         "maintainer": __author__,
         "run_a": str(run_a),
         "run_b": str(run_b),
-        "baseline": {
-            "evidence_status": statuses[0],
-            "access_total_lines": acc_a.get("total_lines", 0),
-            "access_parsed_requests": acc_a.get("parsed_requests", 0),
-            "error_total_lines": err_a.get("total_lines", 0),
-            "dos_score": corr_a.get("dos_score", 0),
-            "verdict": corr_a.get("verdict", "unknown"),
-        },
-        "incident": {
-            "evidence_status": statuses[1],
-            "access_total_lines": acc_b.get("total_lines", 0),
-            "access_parsed_requests": acc_b.get("parsed_requests", 0),
-            "error_total_lines": err_b.get("total_lines", 0),
-            "dos_score": corr_b.get("dos_score", 0),
-            "verdict": corr_b.get("verdict", "unknown"),
-        },
+        "baseline": a,
+        "incident": b,
+        "comparison_status": status,
+        "incomplete_logs": sorted(incomplete),
+        "comparable_signals": sorted(shared) if comparable else [],
+        "unassessable_signals": excluded,
         "deltas": {
-            "access_total_lines": acc_b.get("total_lines", 0) - acc_a.get("total_lines", 0),
-            "access_parsed_requests": acc_b.get("parsed_requests", 0) - acc_a.get("parsed_requests", 0),
-            "error_total_lines": err_b.get("total_lines", 0) - err_a.get("total_lines", 0),
-            "dos_score": corr_b["dos_score"] - corr_a["dos_score"] if comparable else None,
+            "access_total_lines": delta("access_total_lines", "high_http_request_volume"),
+            "access_parsed_requests": delta("access_parsed_requests", "high_http_request_volume"),
+            "error_total_lines": delta("error_total_lines", "elevated_error_log_entries"),
+            "dos_score": b["dos_score"] - a["dos_score"] if same_basis else None,
         },
-        "new_signals": sorted(sig_b - sig_a) if comparable else None,
-        "resolved_signals": sorted(sig_a - sig_b) if comparable else None,
+        "new_signals": sorted((sig_b - sig_a) & shared) if comparable else None,
+        "resolved_signals": sorted((sig_a - sig_b) & shared) if comparable else None,
     }
 
     if getattr(args, "format", "json") == "md":
@@ -896,7 +1132,7 @@ def build_parser() -> argparse.ArgumentParser:
     --ss PATH               Path to ss -s output file
     --pcap PATH             Path to captured .pcap / .pcapng file
     --out PATH              Output path for stats.json (required)
-    --force                 Overwrite existing output file
+    --force                 Replace existing output file (never an input)
 
   analyze
     --access PATH           Path to Apache access.log
@@ -904,7 +1140,7 @@ def build_parser() -> argparse.ArgumentParser:
     --conf PATH             Path to Apache apache2.conf
     --pcap-summary PATH     Path to stats.json produced by import-stats
     --out DIR               Output directory for analysis artifacts (required)
-    --force                 Overwrite existing summary.json / report.md
+    --force                 Replace summary.json / report.md (never inputs)
     --top-n N               Number of top offenders to include in report/summary (default: 5)
 
   diff
@@ -942,7 +1178,7 @@ Maintained by {__author__} (v{__version__})
     p_import.add_argument("--ss", help="Path to ss -s output file")
     p_import.add_argument("--pcap", help="Path to captured .pcap / .pcapng file")
     p_import.add_argument("--out", required=True, help="Output path for stats.json")
-    p_import.add_argument("--force", action="store_true", help="Overwrite existing output file")
+    p_import.add_argument("--force", action="store_true", help="Replace existing output file (never an input)")
     p_import.set_defaults(func=cmd_import_stats)
 
     p_analyze = subparsers.add_parser(
@@ -954,7 +1190,7 @@ Maintained by {__author__} (v{__version__})
     p_analyze.add_argument("--conf", help="Path to Apache apache2.conf")
     p_analyze.add_argument("--pcap-summary", help="Path to stats.json produced by import-stats")
     p_analyze.add_argument("--out", required=True, help="Output directory for analysis artifacts")
-    p_analyze.add_argument("--force", action="store_true", help="Overwrite existing analysis output files")
+    p_analyze.add_argument("--force", action="store_true", help="Replace existing analysis outputs (never inputs)")
     p_analyze.add_argument("--top-n", type=int, default=5, help="Number of top offenders in report/summary (default: 5)")
     p_analyze.set_defaults(func=cmd_analyze)
 

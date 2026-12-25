@@ -55,7 +55,7 @@ Add `--force` to `import-stats` or `analyze` when intentionally overwriting exis
 Run the smoke test suite from the repository root:
 
 ```bash
-PYTHONPATH=src pytest -v tests/test_cli.py
+PYTHONPATH=src pytest -v tests/
 ```
 
 ## Limitations

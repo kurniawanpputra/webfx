@@ -4,6 +4,14 @@ Read-only Linux incident triage CLI for correlating Apache HTTP artifacts (`acce
 
 Maintained by **Kurniawan Pratama Putra**.
 
+## Features (v1.0.0)
+
+- **Log triage (plain & rotated `.gz`):** Parses Apache `access.log` and `error.log` (including `.gz`) and records unparsed line samples.
+- **Decoupled DoS scoring:** Tracks HTTP `5xx` counts (`elevated_http_5xx`) separately from `error.log` error entries (`elevated_error_log_entries`), alongside socket and PCAP telemetry.
+- **Socket & PCAP correlation:** Merges `ss -s` summaries (`estab`, `timewait`, `synrecv` when reported) and classic `.pcap` rates into `stats.json` with SHA-256 source hashing.
+- **Safe forensic outputs:** Leaves evidence untouched and blocks accidental overwrites on `import-stats` and `analyze` unless `--force` is passed.
+- **Run comparison:** Compares baseline vs. incident runs via `webfx diff` to report score deltas, `new_signals`, and `resolved_signals`.
+
 ## Installation
 
 **Ubuntu / Debian prerequisites:** If `./install.sh` fails while creating `/opt/webfx-venv` (`ensurepip`) or building package metadata (`bdist_wheel`), install the venv package and `pip` first:
@@ -37,9 +45,18 @@ webfx analyze --access evidence_incident/access.log --error evidence_incident/er
 webfx diff --run-a runs/baseline --run-b runs/incident
 ```
 
+Add `--force` to `import-stats` or `analyze` when intentionally overwriting existing outputs.
+
 ## Limitations
 
-- **Triage prototype:** Designed for quick lab and incident triage, not yet validated for formal evidentiary or court use.
+- **Scope & validation:** Designed for quick lab and incident triage, not formally validated for evidentiary or court use.
 - **Heuristic correlation:** DoS scoring helps highlight patterns, but confirming a Layer 4 SYN flood vs. a Layer 7 HTTP DoS still requires inspecting raw packet flags (`SYN`/`ACK`) and live socket states (`SYN-RECV`).
+- **`pcapng` captures:** Detected and flagged with a warning in `report.md`, but packet/SYN rate bucketing is skipped (convert to classic `.pcap` if rate telemetry is needed).
+- **`synrecv` visibility:** Depends on Linux kernel and `ss -s` formatting; omitted fields default safely to `None` / `0` and will not appear in `diff` unless present in the compared runs.
 - **Log & snapshot scope:** Relies on Apache logs (`access.log`, `error.log`), `ss -s` snapshots, and PCAP telemetry, so reverse proxies/CDNs or brief sub-second spikes may not be fully visible.
 - **Read-only by design:** Focuses on analysis and reporting rather than mitigation or full payload reconstruction.
+
+## Releases & Feedback
+
+- Releases: [GitHub Releases](https://github.com/kurniawanpputra/webfx/releases)
+- Issues / Feedback: [GitHub Issues](https://github.com/kurniawanpputra/webfx/issues)

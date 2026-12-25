@@ -2,7 +2,7 @@
 
 Read-only Linux incident triage CLI for correlating Apache HTTP artifacts (`access.log`, `error.log`, `apache2.conf`) with network capture and socket snapshots. Zero external dependencies (Python standard library only) with deterministic, reproducible scoring.
 
--Maintained by **Kurniawan Pratama Putra**.
+Maintained by **Kurniawan Pratama Putra**.
 
 ## Features (v1.1.1)
 

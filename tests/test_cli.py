@@ -59,3 +59,44 @@ def test_correlator_workflow(tmp_path: Path, capsys) -> None:
     assert main(["diff", "--run-a", str(run_a), "--run-b", str(run_b)]) == 0
     diff_out = json.loads(capsys.readouterr().out)
     assert diff_out["deltas"]["dos_score"] > 0
+
+
+def test_top_n_offenders_and_diff_markdown(tmp_path: Path, capsys) -> None:
+    access_a = tmp_path / "access_a.log"
+    access_a.write_text(
+        '192.0.2.1 - - [24/Dec/2026:09:00:00 +0700] "GET /health HTTP/1.1" 200 10\n',
+        encoding="utf-8",
+    )
+    access_b = tmp_path / "access_b.log"
+    access_b.write_text(
+        "".join('10.10.10.10 - - [24/Dec/2026:09:00:00 +0700] "GET /api HTTP/1.1" 503 0\n' for _ in range(4))
+        + "".join('10.10.10.11 - - [24/Dec/2026:09:00:01 +0700] "GET /login HTTP/1.1" 500 0\n' for _ in range(2))
+        + '10.10.10.12 - - [24/Dec/2026:09:00:02 +0700] "GET /static HTTP/1.1" 200 10\n',
+        encoding="utf-8",
+    )
+    error_b = tmp_path / "error_b.log"
+    error_b.write_text(
+        "[Thu Dec 24 09:00:00.000000 2026] [core:error] [pid 1] AH00141: boom\n"
+        "[Thu Dec 24 09:00:01.000000 2026] [php:warn] [pid 2] notice\n",
+        encoding="utf-8",
+    )
+
+    run_a = tmp_path / "run_a"
+    run_b = tmp_path / "run_b"
+    assert main(["analyze", "--access", str(access_a), "--out", str(run_a), "--top-n", "2"]) == 0
+    assert main(["analyze", "--access", str(access_b), "--error", str(error_b), "--out", str(run_b), "--top-n", "2"]) == 0
+
+    summary_b = json.loads((run_b / "summary.json").read_text(encoding="utf-8"))
+    assert len(summary_b["top_offenders"]["top_source_ips"]) == 2
+    assert summary_b["top_offenders"]["top_source_ips"][0] == {"ip": "10.10.10.10", "count": 4}
+    assert len(summary_b["top_offenders"]["top_paths"]) == 2
+
+    report_b = (run_b / "report.md").read_text(encoding="utf-8")
+    assert "## Top 2 Offenders" in report_b
+    assert "`10.10.10.10`" in report_b
+
+    capsys.readouterr()
+    assert main(["diff", "--run-a", str(run_a), "--run-b", str(run_b), "--format", "md"]) == 0
+    md_out = capsys.readouterr().out
+    assert "# webfx Diff Summary" in md_out
+    assert "| `dos_score` |" in md_out

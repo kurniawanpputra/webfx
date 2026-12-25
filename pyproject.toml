@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "webfx"
-version = "1.0.0"
+version = "1.1.0"
 description = "Read-only Linux incident triage CLI for correlating Apache HTTP artifacts with socket snapshots and PCAP summaries"
 readme = "README.md"
 requires-python = ">=3.9"

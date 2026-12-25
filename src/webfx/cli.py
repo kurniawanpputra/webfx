@@ -9,6 +9,7 @@ import json
 import re
 import struct
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -491,6 +492,80 @@ def _compute_dos_correlation(artifacts: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _collect_top_offenders(artifacts: dict[str, Any], top_n: int) -> dict[str, list[dict[str, Any]]]:
+    limit = max(1, top_n)
+    access = artifacts.get("access_log") or {}
+    error = artifacts.get("error_log") or {}
+
+    top_ips = [
+        {"ip": ip, "count": count}
+        for ip, count in (access.get("top_ips") or [])[:limit]
+    ]
+    top_paths = [
+        {"path": uri, "count": count}
+        for uri, count in (access.get("top_paths") or [])[:limit]
+    ]
+
+    error_levels: Counter[str] = Counter()
+    for lvl, count in (error.get("level_counts") or {}).items():
+        if isinstance(count, int):
+            error_levels[str(lvl)] += count
+    top_error_levels = [
+        {"level": lvl, "count": count}
+        for lvl, count in error_levels.most_common(limit)
+    ]
+
+    return {
+        "top_source_ips": top_ips,
+        "top_paths": top_paths,
+        "top_error_levels": top_error_levels,
+    }
+
+
+def _render_top_offenders_markdown(offenders: dict[str, list[dict[str, Any]]], top_n: int) -> list[str]:
+    limit = max(1, top_n)
+    lines = [f"## Top {limit} Offenders"]
+
+    def _table(title: str, col: str, key: str, rows: list[dict[str, Any]]) -> None:
+        lines.append(f"### {title}")
+        if not rows:
+            lines.append("- _none_")
+            return
+        lines.append(f"| {col} | Count |")
+        lines.append("| --- | ---: |")
+        for row in rows:
+            lines.append(f"| `{row[key]}` | {row['count']} |")
+
+    _table("Source IPs", "IP", "ip", offenders.get("top_source_ips", []))
+    _table("Paths", "Path", "path", offenders.get("top_paths", []))
+    _table("Error Levels", "Level", "level", offenders.get("top_error_levels", []))
+    return lines
+
+
+def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
+    baseline = diff_data.get("baseline", {})
+    incident = diff_data.get("incident", {})
+    deltas = diff_data.get("deltas", {})
+    new_signals = diff_data.get("new_signals", [])
+    resolved_signals = diff_data.get("resolved_signals", [])
+
+    lines = [
+        f"# webfx Diff Summary (v{diff_data.get('version', __version__)})",
+        f"- Baseline: `{diff_data.get('run_a', '')}` ({baseline.get('verdict', 'unknown')}, score={baseline.get('dos_score', 0)})",
+        f"- Incident: `{diff_data.get('run_b', '')}` ({incident.get('verdict', 'unknown')}, score={incident.get('dos_score', 0)})",
+        "",
+        "| Metric | Delta |",
+        "| --- | ---: |",
+    ]
+    for key in sorted(deltas):
+        lines.append(f"| `{key}` | {deltas[key]} |")
+
+    lines.append("")
+    lines.append("- New signals: " + (", ".join(f"`{s}`" for s in new_signals) if new_signals else "_none_"))
+    lines.append("- Resolved signals: " + (", ".join(f"`{s}`" for s in resolved_signals) if resolved_signals else "_none_"))
+    return "\n".join(lines) + "\n"
+
+
 def cmd_analyze(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
     summary_path = out_dir / "summary.json"
@@ -540,6 +615,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     correlation = _compute_dos_correlation(summary["artifacts"])
     summary["correlation"] = correlation
 
+    top_n = max(1, int(getattr(args, "top_n", 5)))
+    top_offenders = _collect_top_offenders(summary["artifacts"], top_n=top_n)
+    summary["top_offenders"] = top_offenders
+
     unparsed_errors = summary["artifacts"].get("error_log", {}).get("unparsed_sample", [])
     unparsed_access = summary["artifacts"].get("access_log", {}).get("unparsed_sample", [])
     summary["unparsed_error_lines"] = unparsed_errors
@@ -564,6 +643,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     ]
     if pcap_fmt == "pcapng":
         report_lines.append("- Warning: PCAP format is `pcapng`; packet rate telemetry was skipped in triage.")
+    report_lines.append("")
+    report_lines.extend(_render_top_offenders_markdown(top_offenders, top_n=top_n))
     report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
     print(f"Analysis complete -> {summary_path} [{correlation['verdict']}, score={correlation['dos_score']}]")
@@ -623,7 +704,10 @@ def cmd_diff(args: argparse.Namespace) -> int:
         "resolved_signals": sorted(sig_a - sig_b),
     }
 
-    print(json.dumps(diff_data, indent=2))
+    if getattr(args, "format", "json") == "md":
+        print(_format_diff_markdown(diff_data), end="")
+    else:
+        print(json.dumps(diff_data, indent=2))
     return 0
 
 
@@ -642,10 +726,12 @@ def build_parser() -> argparse.ArgumentParser:
     --pcap-summary PATH     Path to stats.json produced by import-stats
     --out DIR               Output directory for analysis artifacts (required)
     --force                 Overwrite existing summary.json / report.md
+    --top-n N               Number of top offenders to include in report/summary (default: 5)
 
   diff
     --run-a DIR             Baseline run directory containing summary.json (required)
     --run-b DIR             Incident run directory containing summary.json (required)
+    --format {{json,md}}      Output format for diff (default: json)
 
 examples:
   webfx import-stats --ss evidence_baseline/socket_statistics.txt --pcap evidence_baseline/baseline.pcap --out evidence_baseline/stats.json
@@ -690,6 +776,7 @@ Maintained by {__author__} (v{__version__})
     p_analyze.add_argument("--pcap-summary", help="Path to stats.json produced by import-stats")
     p_analyze.add_argument("--out", required=True, help="Output directory for analysis artifacts")
     p_analyze.add_argument("--force", action="store_true", help="Overwrite existing analysis output files")
+    p_analyze.add_argument("--top-n", type=int, default=5, help="Number of top offenders in report/summary (default: 5)")
     p_analyze.set_defaults(func=cmd_analyze)
 
     p_diff = subparsers.add_parser(
@@ -698,6 +785,7 @@ Maintained by {__author__} (v{__version__})
     )
     p_diff.add_argument("--run-a", required=True, help="Baseline run directory containing summary.json")
     p_diff.add_argument("--run-b", required=True, help="Incident run directory containing summary.json")
+    p_diff.add_argument("--format", choices=["json", "md"], default="json", help="Diff output format (default: json)")
     p_diff.set_defaults(func=cmd_diff)
 
     return parser

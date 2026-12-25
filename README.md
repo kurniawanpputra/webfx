@@ -4,9 +4,10 @@ Read-only Linux incident triage CLI for correlating Apache HTTP artifacts (`acce
 
 Maintained by **Kurniawan Pratama Putra**.
 
-## Features (v1.1.0)
+## Features (v1.1.1)
 
 - **Log triage (plain & rotated `.gz`):** Parses Apache `access.log` and `error.log` (including `.gz`) and records unparsed line samples.
+- **Evidence integrity & coverage gating:** Rejects zero-evidence `analyze` runs, requires at least one source in `import-stats` with input-derived `source_type` and `collector_tool` metadata, excludes logs below 50% nonblank parse coverage from scoring and rankings, normalizes `null` socket/PCAP sections, and guards `diff` comparisons involving `insufficient_evidence` runs.
 - **Top-N offender summary (`--top-n`):** Highlights the top source IPs, request paths, and `error.log` levels during `analyze`, stored additively under `top_offenders` in `summary.json` and rendered as Markdown tables in `report.md` (default: `5`; access log IPs/paths capped at `10`).
 - **Decoupled DoS scoring:** Tracks HTTP `5xx` counts (`elevated_http_5xx`) separately from `error.log` error entries (`elevated_error_log_entries`), alongside socket and PCAP telemetry.
 - **Socket & PCAP correlation:** Merges `ss -s` summaries (`estab`, `timewait`, `synrecv` when reported) and classic `.pcap` rates into `stats.json` with SHA-256 source hashing.
@@ -60,7 +61,7 @@ PYTHONPATH=src pytest -v tests/test_cli.py
 ## Limitations
 
 - **Scope & validation:** Designed for rapid lab and incident triage, not formally validated for evidentiary or court use. Read-only by design (no mitigation or full payload reconstruction).
-- **Heuristic correlation:** DoS scoring highlights patterns, but confirming a Layer 4 SYN flood vs. a Layer 7 HTTP DoS still requires inspecting raw packet flags (`SYN`/`ACK`) and live socket states (`SYN-RECV`).
+- **Heuristic correlation:** DoS scoring highlights patterns without time-bucketed burst correlation; confirming a Layer 4 SYN flood vs. a Layer 7 HTTP DoS still requires inspecting raw packet flags (`SYN`/`ACK`) and live socket states (`SYN-RECV`).
 - **Telemetry & format gaps:** `pcapng` captures are flagged with a warning in `report.md` and skip packet/SYN rate bucketing (convert to classic `.pcap` if needed). `synrecv` visibility depends on kernel/`ss -s` formatting (omitted fields default to `None` / `0`), and reverse proxies/CDNs or sub-second spikes may not be fully visible in logs and snapshots.
 
 ## Releases & Feedback

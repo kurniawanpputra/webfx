@@ -79,7 +79,7 @@ Check evidence coverage and warnings before interpreting any score. A standalone
 Run the regression suite from the repository root with `pytest` installed (development dependency only):
 
 ```bash
-PYTHONPATH=src python3 -m pytest -v tests/
+PYTHONPATH=src pytest -v tests/
 ```
 
 The v1.1.2 merged candidate passed **164/164 regression tests** across `test_cli.py`, `test_evidence_quality.py`, `test_log_coverage.py`, and `test_socket_summary.py`. Passing tests do not establish production detection accuracy or guarantee the absence of defects.
@@ -89,7 +89,6 @@ The v1.1.2 merged candidate passed **164/164 regression tests** across `test_cli
 - **Scope & validation:** Designed for rapid lab and incident triage, not formally validated for evidentiary or court use. Read-only by design (no mitigation or full payload reconstruction).
 - **Heuristic correlation:** DoS scoring highlights patterns without time-bucketed burst correlation; confirming a Layer 4 SYN flood vs. a Layer 7 HTTP DoS still requires inspecting raw packet flags (`SYN`/`ACK`) and live socket states (`SYN-RECV`).
 - **Telemetry & format gaps:** `pcapng` captures are flagged with a warning in `report.md` and skip packet/SYN rate bucketing (convert to classic `.pcap` if needed). `synrecv` visibility depends on kernel/`ss -s` formatting (omitted measurements remain `null` / `N/A`), and reverse proxies/CDNs or sub-second spikes may not be fully visible in logs and snapshots.
-
 - **Capture validation limits:** Structural validation cannot detect missing whole records at valid file boundaries or establish capture authenticity. PCAPNG remains metadata-only; classic PCAP packet/SYN telemetry has protocol and link-layer limitations.
 - **Known outstanding issues:** Empty or invalid socket summaries, nonpositive `--top-n` values, Apache directive case sensitivity, and rounding near the source-IP concentration threshold remain areas for future fixes.
 - **Comparison limits:** Comparable evidence types do not establish identical collection periods, capture completeness or equivalent network conditions. Source hashes support integrity checks but do not establish chain of custody or authenticity on their own.

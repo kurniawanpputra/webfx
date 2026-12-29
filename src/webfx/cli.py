@@ -51,6 +51,69 @@ _PCAP_TYPES = {
 }
 
 
+def _classify_ethernet_ipv4_tcp_syn(packet: bytes, original_length: int | None = None) -> bool | None:
+    """Return True/False when an IPv4 TCP SYN can be classified, else None.
+
+    None is deliberately used for unsupported or truncated headers. Treating an
+    unavailable TCP flag as False would turn incomplete capture data into a
+    measured zero and could create a false signal resolution in ``diff``.
+    """
+    if len(packet) < 14:
+        return None
+
+    eth_type = struct.unpack("!H", packet[12:14])[0]
+    ip_offset = 14
+    # Support common single and stacked VLAN tags. Do not guess when a tag is
+    # truncated or a different, unsupported link-layer protocol is encountered.
+    while eth_type in (0x8100, 0x88A8, 0x9100):
+        if len(packet) < ip_offset + 4:
+            return None
+        eth_type = struct.unpack("!H", packet[ip_offset + 2:ip_offset + 4])[0]
+        ip_offset += 4
+
+    if eth_type == 0x0806:  # ARP is known not to carry TCP.
+        return False
+    if eth_type != 0x0800:  # IPv6 and other link protocols are not parsed here.
+        return None
+    if len(packet) < ip_offset + 20:
+        return None
+
+    version = packet[ip_offset] >> 4
+    ihl = (packet[ip_offset] & 0x0F) * 4
+    if version != 4 or ihl < 20 or ihl > 60 or len(packet) < ip_offset + ihl:
+        return None
+
+    ip_total_length = struct.unpack("!H", packet[ip_offset + 2:ip_offset + 4])[0]
+    if ip_total_length < ihl:
+        return None
+    if original_length is not None and ip_offset + ip_total_length > original_length:
+        return None
+
+    protocol = packet[ip_offset + 9]
+    if protocol != 6:  # A fully observed IPv4 non-TCP packet cannot be a TCP SYN.
+        return False
+
+    fragment_field = struct.unpack("!H", packet[ip_offset + 6:ip_offset + 8])[0]
+    fragment_offset = fragment_field & 0x1FFF
+    if fragment_offset:
+        # Non-initial fragments do not contain the TCP header.
+        return None
+    if ip_total_length < ihl + 20:
+        return None
+
+    tcp_offset = ip_offset + ihl
+    # The flags byte is byte 13 of the TCP header. A shorter snaplen does not
+    # provide enough evidence to decide whether this packet is an initial SYN.
+    if len(packet) < tcp_offset + 14:
+        return None
+    tcp_header_length = (packet[tcp_offset + 12] >> 4) * 4
+    if tcp_header_length < 20 or tcp_header_length > ip_total_length - ihl:
+        return None
+
+    flags = packet[tcp_offset + 13]
+    return bool((flags & 0x02) and not (flags & 0x10))
+
+
 def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
     if len(data) < 24:
         raise ValueError("Truncated PCAP global header.")
@@ -64,6 +127,7 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
     total_packets = 0
     total_bytes = 0
     syn_packets = 0
+    syn_observation_complete = ethernet
     buckets_map: dict[int, dict[str, Any]] = {}
     min_ts: float | None = None
     max_ts: float | None = None
@@ -89,24 +153,11 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
         total_packets += 1
         total_bytes += orig_len
 
-        is_syn = False
-        if ethernet and len(pkt) >= 14:
-            eth_type = struct.unpack("!H", pkt[12:14])[0]
-            ip_off = 14
-            if eth_type == 0x8100 and len(pkt) >= 18:
-                eth_type = struct.unpack("!H", pkt[16:18])[0]
-                ip_off = 18
-            if eth_type == 0x0800 and len(pkt) >= ip_off + 20:
-                ihl = (pkt[ip_off] & 0x0F) * 4
-                proto = pkt[ip_off + 9]
-                tcp_off = ip_off + ihl
-                fragment = int.from_bytes(pkt[ip_off + 6:ip_off + 8], "big") & 0x1fff
-                if (pkt[ip_off] >> 4 == 4 and ihl >= 20 and not fragment
-                        and proto == 6 and len(pkt) >= tcp_off + 14):
-                    flags = pkt[tcp_off + 13]
-                    if (flags & 0x02) and not (flags & 0x10):
-                        is_syn = True
-                        syn_packets += 1
+        syn_state = _classify_ethernet_ipv4_tcp_syn(pkt, orig_len) if ethernet else None
+        if syn_state is None:
+            syn_observation_complete = False
+        elif syn_state:
+            syn_packets += 1
 
         bucket_sec = int(ts_sec // 60) * 60
         b = buckets_map.setdefault(
@@ -117,11 +168,16 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
                 "packets": 0,
                 "bytes": 0,
                 "syn_count": 0,
+                "syn_observation_complete": ethernet,
+                "syn_unclassified_packets": 0,
             },
         )
         b["packets"] += 1
         b["bytes"] += orig_len
-        if is_syn:
+        if syn_state is None:
+            b["syn_observation_complete"] = False
+            b["syn_unclassified_packets"] += 1
+        elif syn_state:
             b["syn_count"] += 1
 
     if not total_packets:
@@ -129,6 +185,8 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
     buckets = []
     for k in sorted(buckets_map.keys()):
         b = buckets_map[k]
+        syn_rate = (round(b["syn_count"] / 60.0, 4)
+                    if b["syn_observation_complete"] else None)
         buckets.append(
             {
                 "start_utc": b["start_utc"],
@@ -136,9 +194,12 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
                 "pcap": {
                     "packets": b["packets"],
                     "bytes": b["bytes"],
-                    "syn_rate_per_sec": round(b["syn_count"] / 60.0, 4) if ethernet else None,
-                    "new_conn_rate_per_sec": round(b["packets"] / 60.0, 4),
+                    "syn_rate_per_sec": syn_rate,
+                    # Packet volume alone cannot identify new TCP connections.
+                    "new_conn_rate_per_sec": None,
                     "retrans_rate_per_sec": None,
+                    "syn_observation_complete": b["syn_observation_complete"],
+                    "syn_unclassified_packets": b["syn_unclassified_packets"],
                 },
                 "sockets": None,
                 "conntrack": None,
@@ -146,12 +207,17 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
         )
 
     duration = max((max_ts - min_ts), 1.0) if (min_ts is not None and max_ts is not None) else 1.0
+    overall_syn_rate = (round(syn_packets / duration, 4)
+                        if ethernet and syn_observation_complete else None)
     return {
         "snaplen": snaplen,
         "packets": total_packets,
         "bytes": total_bytes,
-        "syn_packets": syn_packets if ethernet else None,
-        "syn_rate_per_sec": round(syn_packets / duration, 4) if ethernet else None,
+        "syn_packets": syn_packets if ethernet and syn_observation_complete else None,
+        "syn_rate_per_sec": overall_syn_rate,
+        "syn_observation_complete": bool(ethernet and syn_observation_complete),
+        "syn_unclassified_packets": sum(b["syn_unclassified_packets"] for b in buckets_map.values()),
+        "new_conn_rate_per_sec": None,
         "buckets": buckets,
     }
 
@@ -610,6 +676,14 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
             warnings.append("No usable TCP socket measurements.")
         if capture_ok:
             sources.append("pcap")
+            if cap.get("format", "pcap-classic") == "pcap-classic":
+                packet_rows = [b.get("pcap") or {} for b in buckets
+                               if isinstance(b, dict) and (b.get("pcap") or {}).get("packets")]
+                if any(row.get("syn_rate_per_sec") is None for row in packet_rows):
+                    warnings.append(
+                        "PCAP: packet counts are available, but SYN-rate analysis is incomplete "
+                        "because one or more captured frames lack supported headers."
+                    )
         elif stats.get("pcap") is not None:
             warnings.append("No usable classic PCAP packet telemetry.")
         if not socket_ok and not capture_ok:

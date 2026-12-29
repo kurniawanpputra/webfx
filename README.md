@@ -1,6 +1,6 @@
 # webfx
 
-**Read-only Linux incident triage CLI Â· v1.2.0**
+**Read-only Linux incident triage CLI · v1.2.0**
 
 WebFX helps you investigate possible denial-of-service (DoS) incidents on Apache servers. It reads existing evidence, highlights busy minutes and request timeouts, and shows what changed between a baseline and an incident. It runs offline with the Python standard library.
 
@@ -13,6 +13,8 @@ Maintained by **Kurniawan Pratama Putra**.
 - See which client IPs appear in both logs during the same UTC minute. Inspect the exact observation and points behind the score.
 - Compare peak request rates, timeout totals and flagged minutes across runs. WebFX withholds score changes across incompatible policies.
 - Reject malformed or empty `ss -s` snapshots and nonpositive `--top-n` values. Read supported Apache directives regardless of case. Compare the 60% concentration threshold using exact counts.
+- Mark SYN-rate analysis unavailable when truncated or unsupported packet headers prevent classification. Keep packet counts usable, but never interpret missing TCP flags as zero SYNs. Leave `new_conn_rate_per_sec` unavailable because packet volume alone cannot identify new connections.
+- Keep SYN-rate measurements unavailable when captured headers are insufficient, rather than treating hidden TCP flags as zero. Do not infer new TCP connections from packet counts.
 
 The three commands are unchanged. The new `--log-timezone` option is optional. **Re-analyze both sets of original evidence with v1.2.0 before comparing a new run with an older baseline.**
 
@@ -121,7 +123,7 @@ WebFX calculates a separate activity score for each observed minute, each untime
 
 When time coverage fails, a separate count of at least 20 untimed generic error entries can contribute 10 points. That count cannot be joined to another observation. Untimed-only errors are labeled separately. An access or timeout log with insufficient timing and no other usable observation cannot establish a baseline.
 
-The standard verdict bands are **0â€“39** low / baseline signal, **40â€“69** moderate DoS signal and **70â€“100** strong DoS signal. These are provisional triage thresholds. A score of 80 does not mean an 80% probability of attack. Validate each finding against the server's normal workload, collection period and operational context.
+The standard verdict bands are **0–39** low / baseline signal, **40–69** moderate DoS signal and **70–100** strong DoS signal. These are provisional triage thresholds. A score of 80 does not mean an 80% probability of attack. Validate each finding against the server's normal workload, collection period and operational context.
 
 ### JSON fields for analysts
 
@@ -131,6 +133,8 @@ The standard verdict bands are **0â€“39** low / baseline signal, **40â€�
 | `timeline.windows` | Minute, clock, sources, rates, timeout counts, matched peers, patterns and points |
 | `timeline.top_timeout_sources` | Separate IP rankings for HTTP 408 and AH01382 |
 | `timeline.peak_rps`, `burst_minutes`, `sustained_minutes`, `slow_http_minutes` | Peak and counts of flagged minutes |
+| `pcap_summary.buckets[].pcap.syn_observation_complete`, `syn_unclassified_packets` | Whether SYN flags could be classified in every packet in that minute |
+| `pcap_summary.buckets[].pcap.new_conn_rate_per_sec` | `null`; packet counts alone do not identify new TCP connections |
 | `correlation.score_basis`, `score_points`, `explanations` | Which observation determined the score and why |
 | `top_offenders` | Frequent request peers, paths and error levels. Frequency alone cannot establish responsibility |
 | `deltas`, `temporal_deltas` | Comparable changes from the baseline to the incident |
@@ -146,7 +150,7 @@ The standard verdict bands are **0â€“39** low / baseline signal, **40â€�
 
 - Standard Apache access and module-level error formats are supported. Custom or virtual-host-prefixed formats may reduce coverage. The configuration reader checks selected directives in the supplied file. It does not expand includes or model virtual hosts.
 - A fixed UTC offset cannot reconstruct daylight-saving transitions or correct clock drift. Account for server clock differences before combining evidence.
-- Classic PCAP provides packet counts. SYN parsing is limited to supported Ethernet/IPv4/TCP headers. PCAPNG is structurally checked and used for metadata only. Validate large captures separately since capture import reads the file into memory.
+- Classic PCAP provides packet counts. SYN-rate analysis is reported only when every frame in a time bucket has enough supported Ethernet/IPv4/TCP header data to classify it; otherwise the SYN rate is `null` and the report carries a warning. Unsupported or truncated headers must not be interpreted as zero SYNs. `new_conn_rate_per_sec` is `null` because packet counts alone cannot establish new TCP connections. PCAPNG is structurally checked and used for metadata only. Validate large captures separately since capture import reads the file into memory.
 - The combined network source hash is derived from the SHA-256 digests of the supplied network files. Hash and preserve original evidence separately, including Apache logs and configuration. Summary validation and hashes alone cannot establish chain of custody.
 - WebFX supports investigation. It cannot confirm intent, perform mitigation or rule out an attack from a low score. Archived runs can contain sensitive IP addresses and request paths.
 
@@ -162,4 +166,4 @@ The tests cover the CLI, evidence quality, coverage thresholds, socket summaries
 
 ## License and feedback
 
-[MIT License](LICENSE.md) Â· [GitHub releases](https://github.com/kurniawanpputra/webfx/releases) Â· [Report an issue](https://github.com/kurniawanpputra/webfx/issues)
+[MIT License](LICENSE.md) · [GitHub releases](https://github.com/kurniawanpputra/webfx/releases) · [Report an issue](https://github.com/kurniawanpputra/webfx/issues)

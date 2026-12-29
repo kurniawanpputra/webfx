@@ -10,6 +10,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if (_SRC / "webfx" / "cli.py").is_file() and str(_SRC) not in sys.path[:1]:
     sys.path.insert(0, str(_SRC))
 
+from webfx import __version__
 from webfx.cli import main
 
 
@@ -337,7 +338,7 @@ def test_missing_field_versus_observed_zero(tmp_path, capsys):
     assert missing["deltas"]["dos_score"] is None
     zero = _compare_runs(capsys, a, c)
     assert zero["resolved_signals"] == ["elevated_syn_recv_sockets"]
-    assert zero["deltas"]["dos_score"] == -20
+    assert zero["deltas"]["dos_score"] == -23
 
 
 def test_matched_runs_keep_numeric_deltas(tmp_path, capsys):
@@ -345,7 +346,7 @@ def test_matched_runs_keep_numeric_deltas(tmp_path, capsys):
     b = _make_run(tmp_path / "b", access=_BUSY)
     d = _compare_runs(capsys, a, b)
     assert d["comparison_status"] == "comparable"
-    assert d["deltas"]["dos_score"] == 60
+    assert d["deltas"]["dos_score"] == 77
     assert d["deltas"]["access_parsed_requests"] == 1199
     assert len(d["new_signals"]) == 3
     assert _compare_runs(capsys, b, a)["resolved_signals"] == d["new_signals"]
@@ -366,18 +367,20 @@ def _access_records():
             f'{503 if i < 20 else 200} 0\n' for i in range(1000)]
 
 
-@pytest.mark.parametrize("count", [1, 20])
+# 21 of 1,000 lines is just above the default 2% tolerance.
+@pytest.mark.parametrize("count", [21, 40])
 def test_partial_access_in_both_directions(tmp_path, capsys, count):
     lines = _access_records()
     a = _make_run(tmp_path / "a", access="".join(lines))
-    lines[:count] = ["example.org:443 " + line for line in lines[:count]]
+    # Damage lines from the end so both runs keep their 5xx signal and lose volume.
+    lines[-count:] = ["example.org:443 " + line for line in lines[-count:]]
     b = _make_run(tmp_path / "b", access="".join(lines))
     for left, right in ((a, b), (b, a)):
         d = _compare_runs(capsys, left, right)
         assert d["comparison_status"] == "not_comparable"
         assert d["deltas"]["dos_score"] is None
         assert d["new_signals"] is None and d["resolved_signals"] is None
-        assert set(d["unassessable_signals"]) == {"high_http_request_volume", "elevated_http_5xx"}
+        assert d["unassessable_signals"] == ["high_http_request_volume"]
         assert "partially parsed" in _compare_runs(capsys, left, right, "md")
 
 
@@ -570,7 +573,7 @@ def test_directive_names_ignore_case(tmp_path, timeout, keepalive, points):
     assert parsed["directives"]["Timeout"] == timeout
     assert parsed["directives"]["KeepAliveTimeout"] == keepalive
     assert "keepalive_enabled" in parsed["risk_flags"]
-    assert summary["correlation"]["dos_score"] == 60 + points
+    assert summary["correlation"]["dos_score"] == 77 + points
 
 
 @pytest.mark.parametrize("field,value", [
@@ -640,7 +643,7 @@ def test_cross_version_policy_and_legacy_comparisons(tmp_path, capsys):
 
 
 def test_help_and_version(capsys):
-    for args, expected in [(["-v"], "webfx 1.2.0"), (["-h"], "--log-timezone"),
+    for args, expected in [(["-v"], f"webfx {__version__}"), (["-h"], "--log-timezone"),
                            (["analyze", "-h"], "AH01382"), (["diff", "-h"], "v1.1.2"),
                            (["import-stats", "-h"], "PCAPNG")]:
         with pytest.raises(SystemExit) as exit_code:

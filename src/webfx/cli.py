@@ -13,6 +13,7 @@ import sys
 import zlib
 from collections import Counter
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -42,6 +43,40 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# Share of unparsed log lines that diff accepts by default, in percent.
+MAX_UNPARSED_PCT = 2.0
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pct(part: int, total: int) -> float:
+    """Percentage that never rounds a nonzero share down to zero."""
+    value = 100 * part / total if total else 0.0
+    return max(round(value, 2), 0.01) if part else 0.0
+
+
+class _InputRecord:
+    """Hash evidence before parsing, then check that nobody wrote to it meanwhile."""
+
+    def __init__(self, role: str, path: Path) -> None:
+        self.path = path
+        self.before = self._state()
+        self.data: dict[str, Any] = {
+            "role": role, "file": str(path), "size_bytes": self.before[0],
+            "sha256": _sha256_file(path), "changed_during_analysis": False,
+        }
+
+    def _state(self) -> tuple[int, int, int]:
+        info = self.path.stat()
+        return info.st_size, info.st_mtime_ns, info.st_ino
+
+    def finish(self) -> dict[str, Any]:
+        self.data["changed_during_analysis"] = self._state() != self.before
+        return self.data
 
 
 # Classic PCAP byte order and timestamp units per second.
@@ -185,8 +220,9 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
     buckets = []
     for k in sorted(buckets_map.keys()):
         b = buckets_map[k]
-        syn_rate = (round(b["syn_count"] / 60.0, 4)
-                    if b["syn_observation_complete"] else None)
+        # Measured among readable packets, so a lower bound when some were unreadable.
+        readable = b["packets"] - b["syn_unclassified_packets"]
+        syn_rate = round(b["syn_count"] / 60.0, 4) if readable else None
         buckets.append(
             {
                 "start_utc": b["start_utc"],
@@ -200,6 +236,7 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
                     "retrans_rate_per_sec": None,
                     "syn_observation_complete": b["syn_observation_complete"],
                     "syn_unclassified_packets": b["syn_unclassified_packets"],
+                    "syn_unclassified_pct": _pct(b["syn_unclassified_packets"], b["packets"]),
                 },
                 "sockets": None,
                 "conntrack": None,
@@ -207,16 +244,18 @@ def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
         )
 
     duration = max((max_ts - min_ts), 1.0) if (min_ts is not None and max_ts is not None) else 1.0
-    overall_syn_rate = (round(syn_packets / duration, 4)
-                        if ethernet and syn_observation_complete else None)
+    unreadable = sum(b["syn_unclassified_packets"] for b in buckets_map.values())
+    readable_any = total_packets > unreadable
+    overall_syn_rate = round(syn_packets / duration, 4) if readable_any else None
     return {
         "snaplen": snaplen,
         "packets": total_packets,
         "bytes": total_bytes,
-        "syn_packets": syn_packets if ethernet and syn_observation_complete else None,
+        "syn_packets": syn_packets if readable_any else None,
         "syn_rate_per_sec": overall_syn_rate,
         "syn_observation_complete": bool(ethernet and syn_observation_complete),
-        "syn_unclassified_packets": sum(b["syn_unclassified_packets"] for b in buckets_map.values()),
+        "syn_unclassified_packets": unreadable,
+        "syn_unclassified_pct": _pct(unreadable, total_packets),
         "new_conn_rate_per_sec": None,
         "buckets": buckets,
     }
@@ -398,11 +437,14 @@ def cmd_import_stats(args: argparse.Namespace) -> int:
         "tool": "webfx",
         "version": __version__,
         "maintainer": __author__,
+        "imported_at_utc": _utc_now(),
+        "inputs": [],
         "source_sha256": None,
         "buckets": [],
     }
 
     hashes: list[str] = []
+    records: list[_InputRecord] = []
     ss_data: dict[str, Any] | None = None
     pcap_data: dict[str, Any] | None = None
 
@@ -411,7 +453,8 @@ def cmd_import_stats(args: argparse.Namespace) -> int:
         if not ss_path.is_file():
             print(f"Error: ss file not found: {ss_path}", file=sys.stderr)
             return 1
-        hashes.append(f"ss:{_sha256_file(ss_path)}")
+        records.append(_InputRecord("ss", ss_path))
+        hashes.append(f"ss:{records[-1].data['sha256']}")
         ss_data = _parse_ss_summary(ss_path)
         payload["socket_statistics"] = ss_data
 
@@ -420,7 +463,8 @@ def cmd_import_stats(args: argparse.Namespace) -> int:
         if not pcap_path.is_file():
             print(f"Error: pcap file not found: {pcap_path}", file=sys.stderr)
             return 1
-        hashes.append(f"pcap:{_sha256_file(pcap_path)}")
+        records.append(_InputRecord("pcap", pcap_path))
+        hashes.append(f"pcap:{records[-1].data['sha256']}")
         pcap_data = _inspect_pcap(pcap_path)
         payload["pcap"] = pcap_data
 
@@ -444,6 +488,10 @@ def cmd_import_stats(args: argparse.Namespace) -> int:
         payload["source_type"] = "ss"
         payload["collector_tool"] = "ss"
 
+    payload["inputs"] = [record.finish() for record in records]
+    for record in payload["inputs"]:
+        if record["changed_during_analysis"]:
+            print(f"Warning: {record['file']} changed while it was read. Import a static copy.", file=sys.stderr)
     payload["source_sha256"] = hashlib.sha256("|".join(hashes).encode("utf-8")).hexdigest()
 
     buckets = list(pcap_data.get("buckets", [])) if pcap_data else []
@@ -577,6 +625,20 @@ def _render_top_offenders_markdown(offenders: dict[str, list[dict[str, Any]]], t
     return lines
 
 
+def _timezone_conflicts(artifacts: dict[str, Any]) -> list[str]:
+    """Compare the offset assumed for one log with offsets recorded in the other."""
+    found = []
+    for name, other in (("error_log", "access_log"), ("access_log", "error_log")):
+        assumed = artifacts.get(name, {}).get("assumed_offset")
+        recorded = artifacts.get(other, {}).get("recorded_offsets") or {}
+        if assumed and recorded and assumed not in recorded:
+            found.append(
+                f"Timezones disagree: {name} was read as {assumed} from --log-timezone, but {other} records "
+                f"{', '.join(recorded)}. The two logs may be misaligned. Check the server offset."
+            )
+    return found
+
+
 def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
     """Check supplied sources. Coverage counts nonblank log records only."""
     warnings: list[str] = []
@@ -617,6 +679,8 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
         elif missed:
             warnings.append(f"{name}: parsed {parsed} of {total} nonblank records.")
 
+    warnings.extend(_timezone_conflicts(artifacts))
+
     if "apache_conf" in artifacts and not any(artifacts["apache_conf"]["directives"].values()):
         warnings.append("No supported Apache directives found.")
 
@@ -650,7 +714,7 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
                 if bucket.get(field) is not None and not isinstance(bucket[field], str):
                     raise ValueError(f"Invalid {field} in telemetry bucket.")
             for key, fields in (("sockets", ("estab", "time_wait", "syn_recv")),
-                                ("pcap", ("packets", "syn_rate_per_sec"))):
+                                ("pcap", ("packets", "syn_rate_per_sec", "syn_unclassified_packets"))):
                 row = bucket.get(key)
                 if row is None:
                     continue
@@ -679,10 +743,11 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
             if cap.get("format", "pcap-classic") == "pcap-classic":
                 packet_rows = [b.get("pcap") or {} for b in buckets
                                if isinstance(b, dict) and (b.get("pcap") or {}).get("packets")]
-                if any(row.get("syn_rate_per_sec") is None for row in packet_rows):
+                undecided = sum(rules.syn_undecided(row) for row in packet_rows)
+                if undecided:
                     warnings.append(
-                        "PCAP: packet counts are available, but SYN-rate analysis is incomplete "
-                        "because one or more captured frames lack supported headers."
+                        f"PCAP: SYN-rate analysis is incomplete. In {undecided} of {len(packet_rows)} minutes, "
+                        "unreadable packets could hide a SYN rate above the threshold."
                     )
         elif stats.get("pcap") is not None:
             warnings.append("No usable classic PCAP packet telemetry.")
@@ -716,6 +781,45 @@ def _display(value: Any) -> str:
     return "N/A" if value is None else str(value)
 
 
+def _provenance_markdown(summary):
+    lines = ["", "## Evidence record", "", f"Analyzed at {summary['analyzed_at_utc']} (UTC, this computer's clock).", "",
+             "| Input | File | Bytes | SHA-256 |", "| --- | --- | ---: | --- |"]
+    stats = summary["artifacts"].get("pcap_summary", {})
+    rows = summary["inputs"] + [
+        {**row, "role": f"{row.get('role')} (hashed at import)"}
+        for row in (stats.get("inputs") or []) if isinstance(row, dict)
+    ]
+    for row in rows:
+        name = str(row.get("file")).replace("`", "%60").replace("|", "%7C")
+        lines.append(f"| {row['role']} | `{name}` | {_display(row.get('size_bytes'))} | `{_display(row.get('sha256'))}` |")
+    lines.extend(f"- Warning: {row['role']} changed while it was read. Its hash may not match the analyzed data."
+                 for row in rows if row.get("changed_during_analysis"))
+    return lines + [""]
+
+
+def _baseline_markdown(baseline, corr):
+    if not baseline:
+        return ["- Baseline: none. Points use absolute volume, which cannot separate an attack from a busy site."]
+    lines = [f"- Baseline: `{baseline['run']}` (score {_display(baseline['dos_score'])})"]
+    lines.extend(f"- Baseline warning: {note}" for note in baseline["notes"])
+    if corr["within_baseline"]:
+        lines.append("- Above a fixed threshold but normal for this baseline, so not scored: "
+                     + ", ".join(corr["within_baseline"]))
+    return lines
+
+
+def _measured(detail):
+    if not detail:
+        return ""
+    text = f" Measured {detail['measurement']}: {detail['value']:g}" if isinstance(detail["value"], float) \
+        else f" Measured {detail['measurement']}: {detail['value']}"
+    if detail["baseline"] is not None:
+        text += f", baseline peak {detail['baseline']}"
+        if detail["growth"] is not None:
+            text += f" ({detail['growth']}x)"
+    return text + "."
+
+
 def _timeline_markdown(timeline, corr, limit):
     lines = ["## Timeline", "", "Windows cover 60 seconds. Missing measurements are N/A.",
              f"- Peak requests per second: {_display(timeline['peak_rps'])}",
@@ -727,7 +831,9 @@ def _timeline_markdown(timeline, corr, limit):
              f"- AH01382 events: {_display(timeline['ah01382'])} "
              f"(header: {_display(timeline['header_timeouts'])}, body: {_display(timeline['body_timeouts'])})",
              f"- Peak timeout observations/min (larger of the two counts): "
-             f"{_display(timeline['peak_timeouts_per_minute'])}"]
+             f"{_display(timeline['peak_timeouts_per_minute'])}",
+             f"- Apache capacity events (MaxRequestWorkers or full scoreboard): {_display(timeline['capacity_events'])}",
+             f"- Entries at crit, alert or emerg level: {_display(timeline['critical_entries'])}"]
     if timeline["slow_http_minutes"]:
         lines.append("- Review AH01382 clusters against normal slow clients, large uploads and network delays. "
                      "Apache can log these events without an HTTP 5xx response.")
@@ -765,12 +871,16 @@ def _timeline_markdown(timeline, corr, limit):
                          f"{peer['http_408']} HTTP 408, {peer['ah01382']} AH01382")
     lines.extend(["", "## Scoring rationale", "",
                   "Use the strongest single observation plus any configuration points, capped at 100. "
+                  "Points grow with the size of the measurement. "
                   "A high score alone cannot establish an attack.",
                   f"- Selected observation: {_display(corr['score_basis'])}"])
     for name, explanation in corr["explanations"].items():
         points = corr["score_points"].get(name)
         label = f"+{points}" if points else "no extra points"
-        lines.append(f"- `{name}` ({label}) — {explanation}")
+        lines.append(f"- `{name}` ({label}) — {explanation}{_measured(corr['score_details'].get(name))}")
+    if corr["score_limited"] and corr["dos_score"] == rules.UNCORROBORATED_MAX:
+        lines.append(f"- Limited to {rules.UNCORROBORATED_MAX}: heavy traffic without a baseline or a sign of server "
+                     "distress cannot be rated strong. Supply --baseline.")
     lines.append("")
     return lines
 
@@ -799,6 +909,11 @@ def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
         for key, value in diff_data["temporal_deltas"].items():
             lines.append(f"| `{key}` | {_display(value)} |")
         lines.append("")
+    scored = diff_data["incident_against_baseline"]
+    if scored:
+        lines.append(f"- Incident scored against this baseline: **{scored['verdict']}** (score: {scored['dos_score']}/100)")
+        for name, detail in scored["score_details"].items():
+            lines.append(f"  - `{name}` (+{scored['score_points'].get(name, 0)}):{_measured(detail)}")
     lines.append(f"- Comparison: {diff_data['comparison_status']}")
     for warning in diff_data["comparison_notes"]:
         lines.append(f"- {warning}")
@@ -830,6 +945,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if top_n < 1:
         raise ValueError("--top-n must be a positive integer.")
     offset = parse_offset(args.log_timezone) if args.log_timezone is not None else None
+    baseline_path = Path(args.baseline) / "summary.json" if args.baseline else None
+    if baseline_path and not baseline_path.is_file():
+        raise ValueError(f"--baseline must be a run directory containing summary.json: {args.baseline}")
     out_dir = Path(args.out)
     summary_path = out_dir / "summary.json"
     report_path = out_dir / "report.md"
@@ -837,14 +955,17 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     inputs = [
         Path(name) for name in (args.access, args.error, args.conf, args.pcap_summary) if name
     ]
-    _check_outputs(inputs, [summary_path, report_path], args.force)
+    _check_outputs(inputs + ([baseline_path] if baseline_path else []), [summary_path, report_path], args.force)
 
     summary: dict[str, Any] = {
         "tool": "webfx",
         "version": __version__,
         "maintainer": __author__,
+        "analyzed_at_utc": _utc_now(),
+        "inputs": [],
         "artifacts": {},
     }
+    records: list[_InputRecord] = []
 
     summary["top_n"] = top_n
     summary["log_timezone"] = args.log_timezone
@@ -855,6 +976,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             p = Path(value)
             if not p.is_file():
                 raise ValueError(f"{name} file not found: {p}")
+            records.append(_InputRecord(name, p))
             artifacts[name] = parse_log(p, access=name == "access_log", offset=offset,
                                         error_log=artifacts.get("error_log"), limit=max(10, top_n))
 
@@ -863,6 +985,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         if not p.is_file():
             print(f"Error: Apache config not found: {p}", file=sys.stderr)
             return 1
+        records.append(_InputRecord("apache_conf", p))
         summary["artifacts"]["apache_conf"] = _parse_conf(p)
 
     if args.pcap_summary:
@@ -870,15 +993,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         if not p.is_file():
             print(f"Error: pcap summary not found: {p}", file=sys.stderr)
             return 1
+        records.append(_InputRecord("pcap_summary", p))
         summary["artifacts"]["pcap_summary"] = json.loads(
             _read_text_safe(p), object_pairs_hook=_unique_fields, parse_constant=_invalid_number, parse_float=_finite
         )
 
+    summary["inputs"] = [record.finish() for record in records]
+    baseline = _baseline_record(baseline_path) if baseline_path else None
+    summary["baseline"] = baseline
     quality = _assess_evidence(summary["artifacts"])
     summary["data_quality"] = quality
     status = quality["evidence_status"]
     eligible_artifacts = _eligible(artifacts, quality)
-    correlation, timeline = rules.correlate(eligible_artifacts, quality["usable_sources"], top_n)
+    correlation, timeline = rules.correlate(
+        eligible_artifacts, quality["usable_sources"], top_n, baseline["metrics"] if baseline else None)
     summary["timeline"] = timeline
     score = correlation["dos_score"]
     score_text = "N/A" if score is None else f"{score}/100"
@@ -907,6 +1035,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
           for name, info in quality["logs"].items()],
         f"- Verdict: **{correlation['verdict']}** (score: {score_text})",
         f"- Scoring policy: `{correlation['policy']}`",
+        *_baseline_markdown(baseline, correlation),
         f"- Offset for unzoned dates: `{args.log_timezone or 'local to each log'}`",
         f"- Signals: {', '.join(correlation['signals']) or 'none'}",
         f"- Access log lines: {_display(access_info.get('total_lines'))} (parsed requests: {_display(access_info.get('parsed_requests'))})",
@@ -923,9 +1052,17 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             f"- Peak SYN rate/sec: {_display(peaks['peak_syn_rate_per_sec'])} | "
             f"Peak pkt rate/sec: {_display(peaks['peak_pkt_rate_per_sec'])}"
         )
+        capture = pcap_sum.get("pcap") or {}
+        if capture.get("syn_unclassified_pct") is not None:
+            report_lines.append(
+                f"- Packets unreadable for SYN analysis: {capture['syn_unclassified_pct']}% "
+                f"({capture.get('syn_unclassified_packets')} of {capture.get('packets')})."
+                + (" The SYN rate counts readable packets only, so it is a minimum."
+                   if capture.get("syn_unclassified_packets") else "")
+            )
     if pcap_fmt == "pcapng":
         report_lines.append("- Warning: PCAP format is `pcapng`. Packet rate telemetry was skipped in triage.")
-    report_lines.append("")
+    report_lines.extend(_provenance_markdown(summary))
     report_lines.extend(_timeline_markdown(timeline, correlation, top_n))
     report_lines.extend(_render_top_offenders_markdown(top_offenders, top_n=top_n))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -967,6 +1104,12 @@ def _observable_signals(artifacts: dict[str, Any], quality: dict[str, Any]) -> s
     return observable
 
 
+def _unparsed_pct(quality: dict[str, Any]) -> dict[str, float]:
+    # Exact shares, so rounding cannot move a log across the tolerance.
+    return {name: 100 * info["unparsed_lines"] / (info["parsed_lines"] + info["unparsed_lines"])
+            for name, info in quality["logs"].items() if info["unparsed_lines"]}
+
+
 def _timeout_fields(artifacts: dict[str, Any]) -> set[str]:
     directives = artifacts.get("apache_conf", {}).get("directives", {})
     return {name for name in ("Timeout", "KeepAliveTimeout")
@@ -1006,8 +1149,7 @@ def _partial_network_rules(artifacts, sources):
                 partial.add(signal)
     if "pcap" in sources:
         captures = [r["pcap"] for r in rows if (r.get("pcap") or {}).get("packets")]
-        measured = sum(c.get("syn_rate_per_sec") is not None for c in captures)
-        if 0 < measured < len(captures):
+        if any(c.get("syn_rate_per_sec") is not None for c in captures) and any(map(rules.syn_undecided, captures)):
             partial.add("elevated_syn_rate")
     return partial
 
@@ -1022,6 +1164,10 @@ class _Run:
     timeline: dict[str, Any]
     missing_ips: set[str]
     partial_network: set[str]
+    unparsed_pct: dict[str, float] = dc_field(default_factory=dict)
+    unparsed_lines: dict[str, int] = dc_field(default_factory=dict)
+    eligible: dict[str, Any] = dc_field(default_factory=dict)
+    sources: list[str] = dc_field(default_factory=list)
 
 
 def _diff_run(data: dict[str, Any]) -> _Run:
@@ -1080,7 +1226,9 @@ def _diff_run(data: dict[str, Any]) -> _Run:
                 observable.update(signals)
                 if eligible[name]["missing_client_ips"]:
                     missing_ips.add(name)
-        expected, timeline = rules.correlate(eligible, quality["usable_sources"], limit)
+        saved_baseline = data["baseline"]
+        normal = rules.validate_baseline(saved_baseline["metrics"]) if saved_baseline is not None else None
+        expected, timeline = rules.correlate(eligible, quality["usable_sources"], limit, normal)
         if json.dumps(data["timeline"], sort_keys=True) != json.dumps(timeline, sort_keys=True):
             raise ValueError("Timeline does not match observations.")
     elif (version == "1.1.2" and "timeline" not in data and "policy" not in corr
@@ -1090,6 +1238,9 @@ def _diff_run(data: dict[str, Any]) -> _Run:
         raise ValueError("Unsupported summary version or scoring policy. Re-analyze the evidence.")
     if json.dumps(corr, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Inconsistent score, verdict or signals. Regenerate the summary.")
+    if version == __version__ and data["baseline"] is not None:
+        # Judge both runs on the same basis. diff supplies its own baseline.
+        corr, timeline = rules.correlate(eligible, quality["usable_sources"], data["top_n"])
     if status == "insufficient_evidence":
         fields.clear()
     access = artifacts.get("access_log", {})
@@ -1104,7 +1255,31 @@ def _diff_run(data: dict[str, Any]) -> _Run:
         "policy": corr.get("policy", "aggregate-1.1.2"),
     }
     return _Run(metrics, observable, fields, set(corr["signals"]), incomplete, timeline,
-                missing_ips, _partial_network_rules(artifacts, quality["usable_sources"]))
+                missing_ips, _partial_network_rules(artifacts, quality["usable_sources"]),
+                _unparsed_pct(quality), {k: v["unparsed_lines"] for k, v in quality["logs"].items()},
+                eligible, quality["usable_sources"])
+
+
+def _baseline_record(path: Path) -> dict[str, Any]:
+    """Read the normal activity levels from an earlier run."""
+    digest = _sha256_file(path)
+    run = _load_run(path)
+    if run.metrics["policy"] != rules.POLICY:
+        raise ValueError(f"Re-analyze the --baseline evidence with v{__version__}.")
+    metrics = rules.baseline_metrics(run.eligible, run.sources)
+    if all(metrics[name] is None for name in rules.BASELINE_FIELDS):
+        raise ValueError("The --baseline run has no usable timed activity to compare with.")
+    notes = []
+    if (run.metrics["dos_score"] or 0) >= 40:
+        notes.append("the baseline itself shows DoS signals, so an attack may be hidden. Choose a quieter period.")
+    minutes = sum(1 for r in run.eligible.get("access_log", {}).get("minutes", []) if r["start"])
+    if metrics["requests"] is not None and minutes < 10:
+        notes.append(f"only {minutes} minute(s) of access log. A short sample can miss normal peaks.")
+    for name, pct in run.unparsed_pct.items():
+        if pct > MAX_UNPARSED_PCT:
+            notes.append(f"{pct:.1f}% of {name} was not parsed, so normal levels may be understated.")
+    return {"run": str(path.parent), "summary_sha256": digest, "dos_score": run.metrics["dos_score"],
+            "notes": notes, "metrics": metrics}
 
 
 def _unique_fields(pairs):
@@ -1158,7 +1333,17 @@ def cmd_diff(args: argparse.Namespace) -> int:
     partial_network = left.partial_network | right.partial_network
     shared = rules_a & rules_b
     notes = []
-    incomplete = left.incomplete_logs | right.incomplete_logs
+    limit = getattr(args, "max_unparsed", MAX_UNPARSED_PCT)
+    if not 0 <= limit <= 50:
+        raise ValueError("--max-unparsed must be between 0 and 50.")
+    affected = left.incomplete_logs | right.incomplete_logs
+    incomplete = {name for name in affected
+                  if not left.unparsed_pct and not right.unparsed_pct
+                  or max(r.unparsed_pct.get(name, 0) for r in (left, right)) > limit}
+    for name in sorted(affected - incomplete):
+        counts = ", ".join(f"{label} {r.unparsed_lines.get(name, 0)} ({r.unparsed_pct.get(name, 0):.2f}%)"
+                           for label, r in (("baseline", left), ("incident", right)))
+        notes.append(f"{name}: unparsed lines within the {limit:g}% tolerance and left out: {counts}.")
     unaligned = set(ta.get("incomplete_sources", ())) | set(tb.get("incomplete_sources", ()))
     same_policy = a["policy"] == b["policy"]
     if not same_policy:
@@ -1192,6 +1377,16 @@ def cmd_diff(args: argparse.Namespace) -> int:
                   and rules_a == rules_b and fields_a == fields_b and not (sig_a | sig_b) - shared)
     status = "comparable" if same_basis else "partial" if comparable else "not_comparable"
 
+    # Runs analyzed with different --baseline values are judged alike here: both
+    # were rescored without one, and the incident is then scored against run A.
+    against = None
+    if same_basis and left.eligible and a["policy"] == rules.POLICY:
+        normal = rules.baseline_metrics(left.eligible, left.sources)
+        if any(normal[name] is not None for name in rules.BASELINE_FIELDS):
+            against, _ = rules.correlate(right.eligible, right.sources, 1, normal)
+            against = {k: against[k] for k in ("dos_score", "verdict", "signals", "within_baseline",
+                                                "score_basis", "score_points", "score_details")}
+
     def delta(key, rule, left=a, right=b):
         if rule not in shared or left.get(key) is None or right.get(key) is None:
             return None
@@ -1216,6 +1411,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
         "run_b": str(run_b),
         "baseline": a,
         "incident": b,
+        "incident_against_baseline": against,
+        "max_unparsed_pct": limit,
         "comparison_status": status,
         "comparison_notes": notes,
         "incomplete_logs": sorted(incomplete),
@@ -1256,11 +1453,13 @@ def build_parser() -> argparse.ArgumentParser:
     --force                 Replace summary.json / report.md (never inputs)
     --log-timezone OFFSET   Offset for unzoned log dates (e.g. +07:00, UTC)
     --top-n N               Positive ranking and visible window limit (default: 5)
+    --baseline DIR          Earlier run of normal traffic to score against
 
   diff
     --run-a DIR             Baseline run directory containing summary.json (required)
     --run-b DIR             Incident run directory containing summary.json (required)
     --format {{json,md}}      Output format for diff (default: json)
+    --max-unparsed PCT      Unparsed log share to tolerate, 0 to 50 (default: 2)
 
 examples:
   webfx import-stats --ss evidence_baseline/socket_statistics.txt --pcap evidence_baseline/baseline.pcap --out evidence_baseline/stats.json
@@ -1313,17 +1512,21 @@ Maintained by {__author__} (v{__version__})
     p_analyze.add_argument("--log-timezone", metavar="OFFSET",
                            help="Offset for unzoned dates (UTC, +07:00, --log-timezone=-0500). "
                                 "By default, local times stay separate for each log.")
+    p_analyze.add_argument("--baseline", metavar="DIR",
+                           help="Run directory for normal traffic. Points then depend on growth over its peaks.")
     p_analyze.set_defaults(func=cmd_analyze)
 
     p_diff = subparsers.add_parser(
         "diff",
         help="Compare baseline and incident runs, including timed signals",
         description="Compare two summary.json files. Incompatible scores are shown as N/A. "
-                    "Re-analyze v1.1.2 evidence for comparisons with v1.2.0.",
+                    f"Re-analyze v1.1.2 and v1.2.x evidence for comparisons with v{__version__}.",
     )
     p_diff.add_argument("--run-a", required=True, help="Baseline run directory containing summary.json")
     p_diff.add_argument("--run-b", required=True, help="Incident run directory containing summary.json")
     p_diff.add_argument("--format", choices=["json", "md"], default="json", help="Diff output format (default: json)")
+    p_diff.add_argument("--max-unparsed", type=float, default=MAX_UNPARSED_PCT, metavar="PCT",
+                        help="Largest share of unparsed log lines to tolerate, 0 to 50 (default: 2)")
     p_diff.set_defaults(func=cmd_diff)
 
     return parser

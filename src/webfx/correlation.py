@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .timeline import MIN_LOG_COVERAGE_PCT, minute_key, timing_eligible
+from .timeline import MIN_LOG_COVERAGE_PCT, canonical_ip, minute_key, timing_eligible
 
-POLICY = "minute-v1"
+POLICY = "minute-v2"
 TIMEOUT_THRESHOLD = 20
 VOLUME = "high_http_request_volume"
 CONCENTRATION = "concentrated_source_ip"
 FIVE_XX = "elevated_http_5xx"
 ERRORS = "elevated_error_log_entries"
+CRITICAL = "critical_apache_errors"
+CAPACITY = "apache_capacity_exhausted"
 CONFIG = "slow_read_vulnerable_timeout_config"
 HTTP_TIMEOUT = "elevated_http_408"
 REQ_TIMEOUT = "request_timeout_burst"
@@ -21,19 +24,53 @@ HEADER = "elevated_request_header_timeouts"
 BODY = "elevated_request_body_timeouts"
 IP_408 = "concentrated_http_408_source"
 IP_ERROR = "concentrated_reqtimeout_source"
+SYN = "elevated_syn_rate"
+PACKETS = "high_packet_rate"
+SYN_FLOOR = 50
 ACCESS_RULES = {VOLUME, CONCENTRATION, FIVE_XX, HTTP_TIMEOUT, IP_408}
-ERROR_RULES = {ERRORS, REQ_TIMEOUT, HEADER, BODY, IP_ERROR}
-PCAP_RULES = {"elevated_syn_rate", "high_packet_rate"}
+ERROR_RULES = {ERRORS, CRITICAL, CAPACITY, REQ_TIMEOUT, HEADER, BODY, IP_ERROR}
+PCAP_RULES = {SYN, PACKETS}
+# signal: (floor, points at the floor, maximum points, multiple of the floor that earns the maximum)
+# Points grow with the logarithm of the measurement, so each doubling adds the same amount.
+SCALES = {
+    VOLUME: (1, 10, 50, 50),  # floor 1 = the smallest traffic that meets any volume trigger
+    CONCENTRATION: (100, 5, 20, 1000),
+    FIVE_XX: (20, 15, 30, 50),
+    ERRORS: (20, 10, 20, 50),
+    CRITICAL: (1, 10, 20, 100),
+    CAPACITY: (1, 25, 25, 2),
+    HTTP_TIMEOUT: (TIMEOUT_THRESHOLD, 40, 60, 10),
+    REQ_TIMEOUT: (TIMEOUT_THRESHOLD, 40, 60, 10),
+    SYN: (SYN_FLOOR, 20, 50, 20),
+    PACKETS: (15000, 10, 20, 20),
+    "high_established_tcp_sockets": (300, 20, 35, 20),
+    "elevated_time_wait_sockets": (150, 10, 20, 20),
+    "elevated_syn_recv_sockets": (50, 20, 50, 20),
+}
+# With a baseline, a signal needs GROWTH_MIN times the baseline peak. GROWTH_FULL earns the maximum.
+GROWTH_MIN = 2
+GROWTH_FULL = 20
+BASELINE_FLOORS = {"requests": 300, "peak_rps": 50}
+BASELINE_MAXIMUM = {VOLUME: (15, 70), SYN: (20, 70)}
+# Heavy traffic alone looks the same as a popular site. Without a baseline or
+# one of these symptoms, the score stays below the strong band.
+SYMPTOMS = {FIVE_XX, HTTP_TIMEOUT, REQ_TIMEOUT, CAPACITY, "elevated_syn_recv_sockets"}
+UNCORROBORATED_MAX = 69
 SOCKET_RULES = {
     "estab": ("high_established_tcp_sockets", 300, 20),
     "time_wait": ("elevated_time_wait_sockets", 150, 10),
     "syn_recv": ("elevated_syn_recv_sockets", 50, 20),
 }
+BASELINE_FIELDS = ("requests", "peak_rps", "status_5xx", "status_408", "errors", "critical", "capacity",
+                   "reqtimeout", "syn_rate_per_sec", "packets", "estab", "time_wait", "syn_recv")
 EXPLANATIONS = {
-    VOLUME: "At least 1,000 requests/min, 100 requests in a second, or sustained traffic.",
+    VOLUME: "Requests per minute or per second reached the volume trigger. Points grow with volume.",
     CONCENTRATION: "One peer supplied at least 60% of 100 or more requests in a minute.",
     FIVE_XX: "At least 20 server error responses in a minute.",
     ERRORS: "At least 20 error-level entries excluding recognised request timeouts.",
+    CRITICAL: "At least one crit, alert or emerg entry. Check the cause, which may be unrelated to load.",
+    CAPACITY: "Apache reported that it reached MaxRequestWorkers or filled its scoreboard. "
+              "Clients may have been refused. Apache logs this once, not per refused request.",
     CONFIG: "Timeout >= 60 s or KeepAliveTimeout >= 10 s. This is context only.",
     HTTP_TIMEOUT: "At least 20 HTTP 408 responses in a minute.",
     REQ_TIMEOUT: "At least 20 AH01382 header/body timeouts in a minute. Investigate possible slow HTTP activity.",
@@ -41,8 +78,8 @@ EXPLANATIONS = {
     BODY: "At least 20 body timeouts in a minute (detail only).",
     IP_408: "One peer accounts for at least 60% of a 408 burst (detail only).",
     IP_ERROR: "One peer accounts for at least 60% of an AH01382 burst (detail only).",
-    "elevated_syn_rate": "At least 50 initial TCP SYN packets per second.",
-    "high_packet_rate": "At least 250 packets per second in a 60-second bucket.",
+    SYN: "At least 50 initial TCP SYN packets per second among readable packets.",
+    PACKETS: "At least 250 packets per second in a 60-second bucket.",
 }
 for _field, (_name, _minimum, _) in SOCKET_RULES.items():
     EXPLANATIONS[_name] = f"At least {_minimum} {_field} sockets in a snapshot."
@@ -106,9 +143,109 @@ def _capture_start(bucket):
     return minute_key(start)
 
 
-def _scores(access, error, packet, packet_bucket):
+def syn_undecided(row):
+    """True when unreadable packets could change whether the SYN rule applies.
+
+    The observed rate is a lower bound. Counting every unreadable packet as a
+    SYN gives the upper bound.
+    """
+    rate = row.get("syn_rate_per_sec")
+    if rate is None:
+        return True
+    return rate < SYN_FLOOR <= rate + (row.get("syn_unclassified_packets") or 0) / 60
+
+
+def baseline_metrics(artifacts, sources):
+    """Peak normal activity from a baseline run. None marks an unusable measurement."""
+    result: dict[str, Any] = dict.fromkeys(BASELINE_FIELDS)
+    result["dominant_peers"] = []
+    for name, fields in (("access_log", ("peak_rps", "status_5xx", "status_408")),
+                         ("error_log", ("errors", "critical", "capacity"))):
+        log = artifacts.get(name)
+        if not log or not timing_eligible(log):
+            continue
+        rows = [r for r in log["minutes"] if r["start"]]
+        for field in fields:
+            result[field] = _peak(rows, field)
+        if name == "access_log":
+            result["requests"] = _peak(rows, "count")
+            result["dominant_peers"] = sorted({r["top_ip"] for r in rows if _concentrated(r)})
+        else:
+            result["reqtimeout"] = max(r["header"] + r["body"] for r in rows)
+    _, sockets, captures = _network(artifacts.get("pcap_summary", {}), sources)
+    for field in SOCKET_RULES:
+        result[field] = _peak(sockets, field)
+    packets = [c["pcap"] for c in captures if c.get("start_utc")]
+    result["packets"] = _peak(packets, "packets")
+    if packets and not any(syn_undecided(p) for p in packets):
+        result["syn_rate_per_sec"] = _peak(packets, "syn_rate_per_sec")
+    return result
+
+
+def validate_baseline(metrics):
+    if not isinstance(metrics, dict) or set(metrics) != {*BASELINE_FIELDS, "dominant_peers"}:
+        raise ValueError("Invalid baseline measurements.")
+    for field in BASELINE_FIELDS:
+        value = metrics[field]
+        types = (int, float) if field == "syn_rate_per_sec" else (int,)
+        if value is not None and (type(value) not in types or not 0 <= value < 2**64):
+            raise ValueError(f"Invalid baseline value for {field}.")
+    peers = metrics["dominant_peers"]
+    if not isinstance(peers, list) or any(not isinstance(p, str) or canonical_ip(p) != p for p in peers):
+        raise ValueError("Invalid baseline peers.")
+    return metrics
+
+
+def _concentrated(row):
+    return row["count"] >= 100 and 5 * row["top_count"] >= 3 * row["count"]
+
+
+class _Candidate:
+    """Points for one observation, measured against the baseline when there is one."""
+
+    def __init__(self, baseline):
+        self.baseline = baseline
+        self.points: dict[str, int] = {}
+        self.details: dict[str, dict[str, Any]] = {}
+        self.within: set[str] = set()
+        self.grew = False
+
+    def add(self, signal, value, field, *, floor=None, unit=None):
+        """Score one measurement and keep the highest result for the signal."""
+        first, low, high, multiple = SCALES[signal]
+        floor = first if floor is None else floor
+        if value is None or value < floor:
+            return
+        normal = self.baseline.get(field) if self.baseline else None
+        detail = {"measurement": unit or field, "value": value, "baseline": normal, "growth": None}
+        if normal is None:
+            position = math.log(value / floor) / math.log(multiple)
+        else:
+            # Half the floor stands in for a near-zero baseline, so 1 -> 5 is not a fivefold surge.
+            growth = value / max(normal, floor / GROWTH_MIN)
+            if growth < GROWTH_MIN:
+                self.within.add(signal)
+                return
+            low, high = BASELINE_MAXIMUM.get(signal, (low, high))
+            position = math.log(growth / GROWTH_MIN) / math.log(GROWTH_FULL / GROWTH_MIN)
+            detail["growth"] = round(value / normal, 2) if normal else None
+            self.grew = True
+        points = round(low + (high - low) * min(1.0, position))
+        if points > self.points.get(signal, -1):
+            self.points[signal] = points
+            self.details[signal] = detail
+
+    def total(self, extra=0):
+        score = min(100, sum(self.points.values()) + extra)
+        if not self.grew and not SYMPTOMS.intersection(self.points):
+            score = min(score, UNCORROBORATED_MAX)
+        return score
+
+
+def _scores(access, error, packet, packet_bucket, baseline):
     # A signal with zero extra points supplies detail for a rule already counted.
-    points = {}
+    result = _Candidate(baseline)
+    points = result.points
     patterns = []
     if access:
         n = access["count"]
@@ -116,22 +253,35 @@ def _scores(access, error, packet, packet_bucket):
             patterns.append("http_request_burst")
         if n >= 600 and access["active_seconds"] >= 30:
             patterns.append("sustained_http_activity")
-        if n >= 1000 or patterns:
-            points[VOLUME] = 25
-        if n >= 100 and 5 * access["top_count"] >= 3 * n:
-            points[CONCENTRATION] = 20
-        if access["status_5xx"] >= 20:
-            points[FIVE_XX] = 15
-        if access["status_408"] >= TIMEOUT_THRESHOLD:
-            points[HTTP_TIMEOUT] = 40
-            if 5 * max(access["peers"].values(), default=0) >= 3 * access["status_408"]:
-                points[IP_408] = 0
+        if baseline and baseline.get("requests") is not None:
+            for field, value in (("requests", n), ("peak_rps", access["peak_rps"])):
+                result.add(VOLUME, value, field, floor=BASELINE_FLOORS[field])
+            if VOLUME in points:
+                result.within.discard(VOLUME)
+        elif n >= 1000 or patterns:
+            sustained = n / 600 if access["active_seconds"] >= 30 else 0
+            result.add(VOLUME, max(1, n / 1000, access["peak_rps"] / 100, sustained), "volume")
+            result.details[VOLUME].update(measurement="requests", value=n)
+        if _concentrated(access):
+            if baseline and access["top_ip"] in baseline["dominant_peers"]:
+                result.within.add(CONCENTRATION)  # The usual proxy or gateway.
+            else:
+                result.add(CONCENTRATION, access["top_count"], "top_count", floor=60)
+        result.add(FIVE_XX, access["status_5xx"], "status_5xx")
+        result.add(HTTP_TIMEOUT, access["status_408"], "status_408")
+        if HTTP_TIMEOUT in points and 5 * max(access["peers"].values(), default=0) >= 3 * access["status_408"]:
+            points[IP_408] = 0
     if error:
-        if error["errors"] >= 20:
-            points[ERRORS] = 10
+        result.add(ERRORS, error["errors"], "errors")
+        result.add(CRITICAL, error["critical"], "critical")
+        result.add(CAPACITY, error["capacity"], "capacity")
         events = error["header"] + error["body"]
-        if events >= TIMEOUT_THRESHOLD:
-            points[REQ_TIMEOUT] = 0 if HTTP_TIMEOUT in points else 40
+        result.add(REQ_TIMEOUT, events, "reqtimeout")
+        if REQ_TIMEOUT in points:
+            if HTTP_TIMEOUT in points:
+                # Both logs can record the same requests. Count the larger result once.
+                smaller = HTTP_TIMEOUT if points[REQ_TIMEOUT] > points[HTTP_TIMEOUT] else REQ_TIMEOUT
+                points[smaller] = 0
             if error["header"] >= TIMEOUT_THRESHOLD:
                 points[HEADER] = 0
             if error["body"] >= TIMEOUT_THRESHOLD:
@@ -139,11 +289,10 @@ def _scores(access, error, packet, packet_bucket):
             if 5 * max(error["peers"].values(), default=0) >= 3 * events:
                 points[IP_ERROR] = 0
     if packet:
-        if (packet.get("syn_rate_per_sec") or 0) >= 50:
-            points["elevated_syn_rate"] = 20
-        if packet_bucket and packet["packets"] >= 15000:
-            points["high_packet_rate"] = 10
-    return points, patterns
+        result.add(SYN, packet.get("syn_rate_per_sec"), "syn_rate_per_sec")
+        if packet_bucket:
+            result.add(PACKETS, packet["packets"], "packets")
+    return result, patterns
 
 
 def _rank(counts, limit):
@@ -157,7 +306,7 @@ def _total(log, key):
     return sum(m[key] for m in log["minutes"]) if log else None
 
 
-def correlate(artifacts, sources, top_n):
+def correlate(artifacts, sources, top_n, baseline=None):
     """Compare independent candidates, never sum peaks from unrelated times."""
     access = artifacts.get("access_log")
     error = artifacts.get("error_log")
@@ -194,7 +343,10 @@ def correlate(artifacts, sources, top_n):
                     "Time-based rules skipped."
                 )
         if kinds - {"UTC"}:
-            warnings.append(f"{source}: local times are isolated. Supply --log-timezone for UTC alignment.")
+            other = access if source == "error_log" else error
+            hint = ", ".join((other or {}).get("recorded_offsets", {}))
+            warnings.append(f"{source}: local times are isolated. Supply --log-timezone for UTC alignment."
+                            + (f" The other log records {hint}." if hint else ""))
         if len(kinds) > 1:
             warnings.append(f"{source}: mixed local and UTC clocks. Time comparisons disabled.")
             if source not in incomplete:
@@ -218,7 +370,8 @@ def correlate(artifacts, sources, top_n):
     peak_timeouts = None
     for (clock, key), group in sorted(groups.items()):
         a, e, packet = group.get("access_log"), group.get("error_log"), group.get("pcap")
-        points, patterns = _scores(a, e, packet, bool(stats.get("buckets")))
+        result, patterns = _scores(a, e, packet, bool(stats.get("buckets")), baseline)
+        points = result.points
         timed = clock != "capture"
         start = key if timed else None
         n408 = a["status_408"] if a else None
@@ -250,36 +403,49 @@ def correlate(artifacts, sources, top_n):
             "body_timeouts": e["body"] if e else None,
             "ah01382": nevents,
             "error_entries": e["errors"] if e else None,
+            "critical_entries": e["critical"] if e else None,
+            "capacity_events": e["capacity"] if e else None,
             "packets": packet.get("packets") if packet else None,
             "syn_rate_per_sec": packet.get("syn_rate_per_sec") if packet else None,
-            "possible_slow_http": REQ_TIMEOUT in points if e else None,
+            "syn_unclassified_pct": packet.get("syn_unclassified_pct") if packet else None,
+            "possible_slow_http": nevents >= TIMEOUT_THRESHOLD if e else None,
             "matched_peers": matches,
             "patterns": patterns,
             "points": points,
-            "activity_score": min(100, sum(points.values())),
+            "activity_score": result.total(),
         }
         windows.append(entry)
-        candidates.append((f"{clock} {key}", points))
+        candidates.append((f"{clock} {key}", result))
     for i, sockets in enumerate(snapshots):
-        points = {
-            signal: weight
-            for field, (signal, minimum, weight) in SOCKET_RULES.items()
-            if (sockets.get(field) or 0) >= minimum
-        }
-        candidates.append((f"socket snapshot {i + 1}", points))
+        result = _Candidate(baseline)
+        for field, (signal, _, _) in SOCKET_RULES.items():
+            result.add(signal, sockets.get(field), field)
+        candidates.append((f"socket snapshot {i + 1}", result))
     # With no usable time, keep simple untimed counts distinct from timed rates.
     if error and not timing_eligible(error):
         for row in error["minutes"]:
-            if row["start"] is None and row["errors"] >= 20:
-                candidates.append(("untimed errors", {ERRORS: 10}))
-    best, selected = max(candidates, key=lambda item: sum(item[1].values()), default=(None, {}))
-    selected = selected.copy()
-    signals = list(dict.fromkeys(name for _, weights in candidates for name in weights))
+            if row["start"] is None:
+                result = _Candidate(None)
+                result.add(CAPACITY, row["capacity"], "capacity")
+                for signal, value in ((ERRORS, row["errors"]), (CRITICAL, row["critical"])):
+                    if value >= SCALES[signal][0]:
+                        # A total without times is no rate, so volume cannot add points.
+                        result.points[signal] = SCALES[signal][1]
+                        result.details[signal] = {"measurement": "untimed total", "value": value,
+                                                  "baseline": None, "growth": None}
+                if result.points:
+                    candidates.append(("untimed errors", result))
     flags = artifacts.get("apache_conf", {}).get("risk_flags", [])
-    if candidates and {"high_request_timeout", "high_keepalive_timeout"}.intersection(flags):
-        selected[CONFIG] = 10
+    extra = 10 if {"high_request_timeout", "high_keepalive_timeout"}.intersection(flags) else 0
+    best, chosen = max(candidates, key=lambda item: (item[1].total(extra), sum(item[1].points.values())),
+                       default=(None, _Candidate(baseline)))
+    selected = chosen.points.copy()
+    signals = list(dict.fromkeys(name for _, c in candidates for name in c.points))
+    within = sorted({name for _, c in candidates for name in c.within} - set(signals))
+    if candidates and extra:
+        selected[CONFIG] = extra
         signals.append(CONFIG)
-    score = min(100, sum(selected.values())) if sources else None
+    score = chosen.total(extra if candidates else 0) if sources else None
     label = verdict(score)
     if (access or error) and not windows and not snapshots:
         warnings.append("Too few valid log times for a time-based assessment.")
@@ -310,6 +476,8 @@ def correlate(artifacts, sources, top_n):
         "body_timeouts": _total(error, "body"),
         "ah01382": (_total(error, "header") + _total(error, "body")) if error else None,
         "peak_timeouts_per_minute": peak_timeouts,
+        "critical_entries": _total(error, "critical"),
+        "capacity_events": _total(error, "capacity"),
         "slow_http_minutes": (
             sum(w["possible_slow_http"] is True for w in windows)
             if error and timing_eligible(error)
@@ -325,6 +493,10 @@ def correlate(artifacts, sources, top_n):
         "telemetry_peaks": peaks,
         "score_basis": best,
         "score_points": selected,
+        "score_details": chosen.details,
+        "score_limited": score is not None and score < min(100, sum(selected.values())),
+        "compared_with_baseline": baseline is not None,
+        "within_baseline": within,
         "explanations": {name: EXPLANATIONS[name] for name in signals},
     }
     return corr, timeline

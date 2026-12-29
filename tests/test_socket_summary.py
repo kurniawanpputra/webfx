@@ -88,7 +88,7 @@ def test_missing_vs_measured_syn_recv(tmp_path, syn_recv):
     assert peaks["max_syn_recv_tcp"] == syn_recv
     assert peaks["peak_pkt_rate_per_sec"] is None
     assert peaks["peak_syn_rate_per_sec"] is None
-    assert corr["dos_score"] == (20 if syn_recv == 70 else 0)
+    assert corr["dos_score"] == (23 if syn_recv == 70 else 0)
     display = "N/A" if syn_recv is None else str(syn_recv)
     assert f"SYN_RECV: {display}" in report
     assert "Access log lines: N/A" in report

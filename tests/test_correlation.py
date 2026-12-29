@@ -113,10 +113,10 @@ def test_one_second_versus_one_day(tmp_path, capsys):
     assert quiet["correlation"]["dos_score"] == 0
     assert busy["timeline"]["peak_rps"] == 1200
     assert busy["timeline"]["burst_minutes"] == 1
-    assert busy["correlation"]["dos_score"] == 45
+    assert busy["correlation"]["dos_score"] == 47
     result = diff(a, b, capsys)
     assert result["deltas"]["access_parsed_requests"] == 0
-    assert result["deltas"]["dos_score"] == 45
+    assert result["deltas"]["dos_score"] == 47
     assert result["temporal_deltas"]["peak_rps"] == 1199
     assert result["temporal_deltas"]["ah01382"] is None
     assert diff(b, a, capsys)["temporal_deltas"]["peak_rps"] == -1199
@@ -139,7 +139,7 @@ def test_volume_edges_and_diverse_peers(tmp_path, count, active, burst, sustaine
     data = run(tmp_path, log=lines)
     assert data["timeline"]["burst_minutes"] == burst
     assert data["timeline"]["sustained_minutes"] == sustained
-    assert data["correlation"]["dos_score"] == (25 if burst or sustained else 0)
+    assert data["correlation"]["dos_score"] == (10 if burst or sustained else 0)
     assert data["correlation"]["verdict"] == "low / baseline signal"
 
 
@@ -167,7 +167,7 @@ def test_same_events_in_ten_seconds_and_over_a_day(tmp_path, capsys):
     assert event["timeline"]["body_timeouts"] == 65
     assert event["timeline"]["top_timeout_sources"]["ah01382"] == [{"ip": "192.0.2.1", "count": 100}]
     assert day["correlation"]["dos_score"] == 0
-    assert event["correlation"]["dos_score"] == 40
+    assert event["correlation"]["dos_score"] == 54
     assert "elevated_http_5xx" not in event["correlation"]["signals"]
     assert "elevated_error_log_entries" not in event["correlation"]["signals"]
     result = diff(a, b, capsys)
@@ -188,7 +188,7 @@ def test_paired_408_and_ah01382(tmp_path, zone, windows, matched):
     assert len(t["windows"]) == windows
     assert t["peak_timeouts_per_minute"] == 40
     assert t["http_408"] == 40 and t["ah01382"] == 20
-    assert data["correlation"]["dos_score"] == 40
+    assert data["correlation"]["dos_score"] == 46
     matches = [peer for w in t["windows"] for peer in w["matched_peers"]]
     assert matches == (
         [{"ip": "2001:db8::1", "requests": 40, "http_408": 40, "ah01382": 20}] if matched else []
@@ -264,7 +264,7 @@ def test_rotated_logs_and_explicit_offset_override(tmp_path):
     assert result["timeline"]["peak_timeouts_per_minute"] == 19
 
 
-@pytest.mark.parametrize("minute,score", [(0, 65), (1, 45)])
+@pytest.mark.parametrize("minute,score", [(0, 67), (1, 47)])
 def test_real_capture_bucket_alignment(tmp_path, minute, score):
     sec = int(datetime(2026, 12, 24, 2, minute, tzinfo=timezone.utc).timestamp())
     packet = bytes.fromhex(
@@ -295,7 +295,7 @@ def test_points_and_explanations_match_score_cap(tmp_path):
     )
     corr = data["correlation"]
     assert set(corr["explanations"]) == set(corr["signals"])
-    assert sum(corr["score_points"].values()) == 110
+    assert sum(corr["score_points"].values()) == 125
     assert corr["dos_score"] == 100
     assert "Scoring rationale" in (tmp_path / "report.md").read_text()
 
@@ -343,4 +343,4 @@ def test_markdown_temporal_delta_and_missing_values(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "| `ah01382` | 30 |" in text
     assert "| `peak_rps` | N/A |" in text
-    assert "| `dos_score` | 40 |" in text
+    assert "| `dos_score` | 44 |" in text

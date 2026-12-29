@@ -107,7 +107,7 @@ def test_truncated_tcp_flags_are_unknown_not_zero():
     assert bucket["syn_unclassified_packets"] == 1
 
 
-def test_one_unclassifiable_frame_invalidates_syn_rate_for_its_minute():
+def test_unreadable_frame_keeps_rate_from_readable_packets():
     full = _ethernet_ipv4_tcp(flags=0x02)
     truncated = full[:40]
     result = _parse_pcap_classic(
@@ -116,12 +116,13 @@ def test_one_unclassifiable_frame_invalidates_syn_rate_for_its_minute():
 
     bucket = result["buckets"][0]["pcap"]
     assert bucket["packets"] == 2
-    assert bucket["syn_rate_per_sec"] is None
-    assert result["syn_rate_per_sec"] is None
-    assert result["syn_packets"] is None
+    assert bucket["syn_rate_per_sec"] == pytest.approx(0.0167, abs=1e-7)
+    assert bucket["syn_unclassified_pct"] == result["syn_unclassified_pct"] == 50.0
+    assert bucket["syn_observation_complete"] is False
+    assert result["syn_packets"] == 1
 
 
-def test_incomplete_minute_is_null_without_erasing_complete_minute():
+def test_unreadable_minute_is_null_without_erasing_complete_minute():
     full = _ethernet_ipv4_tcp(flags=0x02)
     truncated = full[:40]
     result = _parse_pcap_classic(
@@ -131,7 +132,7 @@ def test_incomplete_minute_is_null_without_erasing_complete_minute():
     by_start = {row["start_utc"]: row["pcap"] for row in result["buckets"]}
     assert by_start["1970-01-01T00:02:00Z"]["syn_rate_per_sec"] == pytest.approx(0.0167, abs=1e-7)
     assert by_start["1970-01-01T00:03:00Z"]["syn_rate_per_sec"] is None
-    assert result["syn_rate_per_sec"] is None
+    assert result["syn_packets"] == 1
 
 
 def test_unsupported_ipv6_packet_makes_ipv4_only_syn_metric_unknown():

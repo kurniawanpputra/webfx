@@ -36,6 +36,16 @@ _TIMEOUT = re.compile(
 )
 
 
+# Apache logs capacity exhaustion once per process. Anchored to the message start
+# so client-supplied text later in a line cannot imitate the event.
+_CAPACITY = re.compile(
+    r"^(?:\[pid [^\]]+\]\s*)?AH\d{5}:\s+"
+    r"(?:server reached Max(?:RequestWorkers|Clients)\b|scoreboard is full\b)",
+    re.I,
+)
+CRITICAL_LEVELS = ("emerg", "alert", "crit")
+
+
 @lru_cache(maxsize=64)
 def parse_offset(value: str) -> timezone:
     """Fixed offset for dates that do not carry one. No DST inference."""
@@ -69,6 +79,18 @@ def _second(stamp: str, offset: timezone | None) -> datetime | None:
         return dt.astimezone(timezone.utc) if offset else dt
     except (ValueError, KeyError, OverflowError):
         return None
+
+
+def offset_label(offset: timezone) -> str:
+    minutes = int(offset.utcoffset(None).total_seconds() // 60)
+    sign, minutes = ("-", -minutes) if minutes < 0 else ("+", minutes)
+    return f"{sign}{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+@lru_cache(maxsize=1024)
+def _recorded_offset(tail: str) -> str | None:
+    m = _ZONE.search(tail)
+    return offset_label(parse_offset(m[1])) if m else None
 
 
 def timestamp(raw: str | None, offset: timezone | None = None) -> datetime | None:
@@ -131,6 +153,8 @@ def _minute():
         "errors": 0,
         "header": 0,
         "body": 0,
+        "critical": 0,
+        "capacity": 0,
         "matched": Counter(),
     }
 
@@ -150,7 +174,8 @@ def _compact(key, row, access):
             matched=dict(sorted(row["matched"].items())),
         )
     else:
-        result.update(errors=row["errors"], header=row["header"], body=row["body"])
+        result.update(errors=row["errors"], header=row["header"], body=row["body"],
+                      critical=row["critical"], capacity=row["capacity"])
     return result
 
 
@@ -165,6 +190,8 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
     rows = defaultdict(_minute)
     statuses, levels, methods, paths, ips = (Counter() for _ in range(5))
     samples = []
+    offsets: Counter[str] = Counter()
+    assumed = 0
     total = missed = missing_time = missing_ip = parsed = 0
     reason = "unparsed_access_line" if access else "unparsed_error_line"
     for total, line in enumerate(_read(path), 1):
@@ -184,6 +211,12 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
         row["count"] += 1
         if not dt:
             missing_time += 1
+        else:
+            recorded = _recorded_offset(match["stamp"].strip()[-6:])
+            if recorded:
+                offsets[recorded] += 1
+            elif offset:
+                assumed += 1
         if access:
             status = match["status"]
             statuses[status] += 1
@@ -219,6 +252,10 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
             elif level == "error":
                 # Timeouts have a separate rule. Do not also score generic errors.
                 row["errors"] += 1
+            elif level in CRITICAL_LEVELS:
+                row["critical"] += 1
+            if match["module"].lower().startswith(("mpm_", "core")) and _CAPACITY.match(match["message"]):
+                row["capacity"] += 1
     data = {
         "file": str(path),
         "total_lines": total,
@@ -226,6 +263,9 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
         "unparsed_sample": samples,
         "missing_timestamps": missing_time,
         "missing_client_ips": missing_ip,
+        "recorded_offsets": dict(sorted(offsets.items())),
+        "assumed_offset": offset_label(offset) if assumed else None,
+        "assumed_offset_records": assumed,
         "minutes": [_compact(key, rows[key], access) for key in sorted(rows, key=lambda k: k or "")],
     }
     if access:
@@ -269,7 +309,7 @@ def validate_minutes(log, access):
     rows = log["minutes"]
     if not isinstance(rows, list):
         raise ValueError("Expected a list of log minutes.")
-    total = untimed = unattributed = events = errors = 0
+    total = untimed = unattributed = events = errors = critical = 0
     previous = None
     for i, row in enumerate(rows):
         key, n = row["start"], _count(row["count"])
@@ -308,12 +348,23 @@ def validate_minutes(log, access):
         else:
             count = _count(row["header"]) + _count(row["body"])
             errors += _count(row["errors"])
-            if count + row["errors"] > n:
+            critical += _count(row["critical"])
+            if count + row["errors"] + row["critical"] > n or _count(row["capacity"]) > n:
                 raise ValueError("Inconsistent error minute.")
         if peers > count:
             raise ValueError("More timeout peers than events.")
         unattributed += count - peers
         events += count
+    offsets = log["recorded_offsets"]
+    if (
+        not isinstance(offsets, dict)
+        or any(offset_label(parse_offset(k)) != k for k in offsets)
+        or sum(_count(v) for v in offsets.values()) + _count(log["assumed_offset_records"]) > total - untimed
+        or (log["assumed_offset"] is None) != (log["assumed_offset_records"] == 0)
+        or (log["assumed_offset"] is not None
+            and offset_label(parse_offset(log["assumed_offset"])) != log["assumed_offset"])
+    ):
+        raise ValueError("Invalid recorded time offsets.")
     missing = _count(log["missing_client_ips"])
     if (
         total != log["parsed_requests" if access else "parsed_lines"]
@@ -334,5 +385,7 @@ def validate_minutes(log, access):
             or missing < unattributed
         ):
             raise ValueError("Status totals do not match the timeline.")
+    elif critical > sum(log["level_counts"].get(k, 0) for k in CRITICAL_LEVELS):
+        raise ValueError("Critical totals do not match the timeline.")
     elif not errors <= log["level_counts"].get("error", 0) <= errors + events or missing != unattributed:
         raise ValueError("Error totals do not match the timeline.")

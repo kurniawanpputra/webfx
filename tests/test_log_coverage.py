@@ -44,7 +44,7 @@ def test_keep_independent_evidence(tmp_path, error):
     data = analyze(tmp_path, 599, 1200, network=True, error=error)
     assert data["data_quality"]["evidence_status"] == "partial"
     assert data["data_quality"]["usable_sources"] == ["sockets"]
-    assert data["correlation"]["dos_score"] == 20
+    assert data["correlation"]["dos_score"] == 24
     assert data["correlation"]["signals"] == ["high_established_tcp_sockets"]
     assert not any(data["top_offenders"].values())
     assert "Excluded from scoring" in (tmp_path / "report.md").read_text()
@@ -61,8 +61,9 @@ def test_diff(tmp_path, capsys):
     assert result["resolved_signals"] is None
 
 
-@pytest.mark.parametrize("valid,eligible", [(1, False), (599, False), (600, True), (1200, True)])
-def test_timestamp_coverage_is_independent(tmp_path, valid, eligible):
+@pytest.mark.parametrize("valid,score", [(1, None), (599, None), (600, 66), (1200, 77)])
+def test_timestamp_coverage_is_independent(tmp_path, valid, score):
+    eligible = score is not None
     log = tmp_path / "access"
     log.write_text(LINE * valid + LINE.replace("Dec", "???") * (1200 - valid))
     assert main(["analyze", "--access", str(log), "--out", str(tmp_path)]) == 0
@@ -71,7 +72,7 @@ def test_timestamp_coverage_is_independent(tmp_path, valid, eligible):
     assert quality["coverage_pct"] == 100 and quality["timed_lines"] == valid
     assert quality["eligible_for_timing"] is eligible
     assert data["timeline"]["peak_rps"] == (valid if eligible else None)
-    assert data["correlation"]["dos_score"] == (60 if eligible else None)
+    assert data["correlation"]["dos_score"] == score
 
 
 def test_low_coverage_timeouts_are_excluded_even_when_clustered(tmp_path):

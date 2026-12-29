@@ -141,7 +141,10 @@ def test_peak_skips_unobserved_buckets(tmp_path):
         "max_syn_recv_tcp": None, "peak_syn_rate_per_sec": 0,
         "peak_pkt_rate_per_sec": 250,
     }
-    assert summary["correlation"]["dos_score"] == 30
+    # The untimed socket snapshot cannot establish overlap with this packet peak.
+    assert set(summary["correlation"]["signals"]) == {"high_established_tcp_sockets", "high_packet_rate"}
+    assert summary["correlation"]["score_points"] == {"high_established_tcp_sockets": 20}
+    assert summary["correlation"]["dos_score"] == 20
 
 
 def test_whole_capture_is_not_a_one_minute_bucket(tmp_path):
@@ -160,3 +163,67 @@ def test_no_activity_has_no_measured_peaks(tmp_path):
     assert len(peaks) == 5 and all(value is None for value in peaks.values())
     assert summary["correlation"]["dos_score"] is None
     assert "score: N/A" in report
+
+
+@pytest.mark.parametrize("text", [
+    "", "\n\n", "unknown", "Total: 3", "TCP: 2 (estab 1)",
+    "Total: 0\nTCP: 0 ()", "Total: -1\nTCP: 1 (estab 1)",
+    "Total: 10\nTCP: 1 (estab -1)", "Total: 8\nTCP: 7 (estab 4.2)",
+    "Total: 50\nTCP: 45 (estab 1, estab 2)", "Total: 5\nTCP: 3 (foo 3)",
+    "Total: 80\nTCP: 8 (estab 1, timewait 4, time_wait 5)",
+    "Total: 1\nTCP: 2 (estab 1)\nTotal: 2\nTCP: 2 (estab 1)",
+    "Total: 1\nTCP: 2 (estab 18446744073709551616)",
+])
+def test_reject_malformed_snapshot_before_replacement(tmp_path, capsys, text):
+    ss = tmp_path / "ss.txt"
+    ss.write_text(text)
+    out = tmp_path / "stats.json"
+    out.write_text("previous run")
+    assert main(["import-stats", "--ss", str(ss), "--out", str(out), "--force"]) == 1
+    assert "Error:" in capsys.readouterr().err
+    assert out.read_text() == "previous run" and ss.read_text() == text
+
+
+@pytest.mark.parametrize("text,estab,wait,syn", [
+    ("Total: 2\nTCP: 14 (estab 0, closed 12, orphaned 0, timewait 0)", 0, 0, None),
+    ("Total: 0\nTCP: 0 (estab 0, timewait 0, synrecv 0)", 0, 0, 0),
+    ("Total: 300 (kernel 600)\nTCP: 61 (estab 7, orphaned 0, syn-recv 2, timewait 13/0)", 7, 13, 2),
+    ("Total: 100\nTCP: 40 (time_wait 7, syn_recv 6)\nTransport Total IP IPv6", None, 7, 6),
+])
+def test_snapshot_variants(tmp_path, text, estab, wait, syn):
+    ss, out = tmp_path / "ss.txt", tmp_path / "stats.json"
+    ss.write_text(text)
+    assert main(["import-stats", "--ss", str(ss), "--out", str(out)]) == 0
+    result = json.loads(out.read_text())
+    metrics = result["socket_statistics"]["tcp"]
+    assert (metrics["estab"], metrics["time_wait"], metrics["syn_recv"]) == (estab, wait, syn)
+    assert result["socket_time_utc"] is None
+    summary, _ = analyze(tmp_path, out)
+    assert summary["timeline"]["windows"] == []
+    assert summary["timeline"]["peak_rps"] is None
+
+
+@pytest.mark.parametrize("field", ["estab", "timewait", "synrecv"])
+def test_impossible_socket_counter(tmp_path, field):
+    ss, out = tmp_path / "ss.txt", tmp_path / "stats.json"
+    ss.write_text(f"Total: 12\nTCP: 10 ({field} 11)\n")
+    assert main(["import-stats", "--ss", str(ss), "--out", str(out)]) == 1
+    assert not out.exists()
+
+
+def test_missing_snapshot_field_cannot_resolve_a_signal(tmp_path, capsys):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder, snapshots in [(a, [{"estab": 400, "time_wait": 10}]),
+                              (b, [{"estab": 10, "time_wait": 20}, {"time_wait": 200}])]:
+        folder.mkdir()
+        path = folder / "stats.json"
+        path.write_text(json.dumps({"buckets": [{"sockets": s} for s in snapshots]}))
+        analyze(folder, path)
+    capsys.readouterr()
+    assert main(["diff", "--run-a", str(a / "run"), "--run-b", str(b / "run")]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["comparison_status"] == "partial"
+    assert data["unassessable_signals"] == ["high_established_tcp_sockets"]
+    assert data["new_signals"] == ["elevated_time_wait_sockets"]
+    assert data["resolved_signals"] == []
+    assert data["deltas"]["dos_score"] is None

@@ -86,3 +86,58 @@ def test_no_inputs(tmp_path):
     out = tmp_path / "run"
     assert main(["analyze", "--out", str(out), "--force"]) == 1
     assert not out.exists()
+
+
+@pytest.mark.parametrize("text", [
+    '{"schema_version":"future"}', '{"buckets":[],"buckets":[]}', '{"other":1e999}',
+    '{"buckets":[{"pcap":{"packets":1,"syn_rate_per_sec":NaN}}]}',
+    '{"buckets":[{"sockets":{"estab":true}}]}',
+    '{"buckets":[{"pcap":{"packets":-1}}]}',
+    '{"buckets":[{"start_utc":false,"pcap":{"packets":5}}]}',
+    '{"buckets":[{"start_utc":"invalid","pcap":{"packets":5}}]}',
+    '{"buckets":[{"start_utc":"2026-12-24T00:00:00","pcap":{"packets":5}}]}',
+    '{"buckets":[{"start_utc":"2026-12-24T00:00:01Z","pcap":{"packets":5}}]}',
+    '{"buckets":[{"start_utc":"2026-12-24T00:00:00.99Z","pcap":{"packets":5}}]}',
+    '{"buckets":[{"end_utc":"2026-12-24T00:01:00Z","pcap":{"packets":5}}]}',
+    '{"buckets":[{"start_utc":"2026-12-24T00:00:00Z","end_utc":"2026-12-24T00:02:00Z","pcap":{"packets":5}}]}',
+    '{"buckets":[{"start_utc":"2026-12-24T00:00:00Z","pcap":{"packets":1}},'
+    '{"start_utc":"2026-12-24T00:00:00Z","pcap":{"packets":1}}]}',
+])
+def test_malformed_telemetry_never_produces_a_report(tmp_path, text):
+    stats = tmp_path / "stats.json"
+    stats.write_text(text)
+    assert main(["analyze", "--pcap-summary", str(stats), "--out", str(tmp_path)]) == 1
+    assert not (tmp_path / "report.md").exists()
+    assert not (tmp_path / "summary.json").exists()
+
+
+def test_invalid_time_cannot_resolve_signal(tmp_path, capsys):
+    a, b = tmp_path / "a", tmp_path / "b"
+    analyze(a, access=LINE * 100)
+    bad, report = analyze(b, access=LINE.replace("Dec", "Bad") * 100)
+    assert bad["timeline"]["peak_rps"] is None
+    assert bad["correlation"]["dos_score"] is None
+    assert "baseline signal" not in report
+    assert "insufficient timing evidence" in report
+    capsys.readouterr()
+    for x, y in ((a, b), (b, a)):
+        assert main(["diff", "--run-a", str(x / "run"), "--run-b", str(y / "run")]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["new_signals"] is None and result["resolved_signals"] is None
+        assert result["deltas"]["dos_score"] is None
+        assert result["temporal_deltas"]["peak_rps"] is None
+
+
+def test_missing_peer_does_not_resolve_concentration(tmp_path, capsys):
+    a, b = tmp_path / "a", tmp_path / "b"
+    analyze(a, access=LINE * 100)
+    unknown, _ = analyze(b, access=LINE.replace("192.0.2.1", "unknown") * 100)
+    assert unknown["top_offenders"]["top_source_ips"] == []
+    capsys.readouterr()
+    assert main(["diff", "--run-a", str(a / "run"), "--run-b", str(b / "run")]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["comparison_status"] == "partial"
+    assert data["resolved_signals"] == []
+    assert data["unassessable_signals"] == ["concentrated_source_ip"]
+    assert data["deltas"]["dos_score"] is None
+    assert data["temporal_deltas"]["peak_rps"] == 0

@@ -1,40 +1,27 @@
 # webfx
 
-Read-only Linux incident triage CLI for correlating Apache HTTP artifacts (`access.log`, `error.log`, `apache2.conf`) with network capture and socket snapshots. Zero external dependencies (Python standard library only) with deterministic, reproducible scoring.
+**Read-only Linux incident triage CLI Â· v1.2.0**
+
+WebFX helps you investigate possible denial-of-service (DoS) incidents on Apache servers. It reads existing evidence, highlights busy minutes and request timeouts, and shows what changed between a baseline and an incident. It runs offline with the Python standard library.
 
 Maintained by **Kurniawan Pratama Putra**.
 
-## What's New in v1.1.2
+## What's new in v1.2.0
 
-**Evidence Integrity & Forensic Reliability** — a maintenance release focused on preventing misleading comparisons, preserving source evidence, and validating capture inputs without changing the existing CLI workflow.
+- Compare traffic by minute and see peak requests per second. A burst of 1,200 requests in one second now produces a different result from 1,200 requests spread over a day.
+- Investigate possible slow HTTP activity through Apache `AH01382` header and body read timeouts, even without HTTP 5xx responses. Review HTTP 408 counts separately.
+- See which client IPs appear in both logs during the same UTC minute. Inspect the exact observation and points behind the score.
+- Compare peak request rates, timeout totals and flagged minutes across runs. WebFX withholds score changes across incompatible policies.
+- Reject malformed or empty `ss -s` snapshots and nonpositive `--top-n` values. Read supported Apache directives regardless of case. Compare the 60% concentration threshold using exact counts.
 
-- **Evidence-aware comparisons:** `diff` no longer treats unavailable evidence as proof that a signal has resolved. Comparisons report `comparable`, `partial`, or `not_comparable`, with `unassessable_signals` and unavailable deltas represented explicitly.
-- **Partial-log comparison safety:** Even one skipped nonblank log record prevents comparison of signals dependent on that log and suppresses the overall score delta. Independent comparable signals remain available.
-- **Missing telemetry:** Unobserved socket and packet measurements remain `null` in JSON and `N/A` in Markdown instead of being treated as measured zero.
-- **Input-output collision protection:** Rejects output paths that alias input evidence, including symbolic and hard links, even with `--force`. Forced output replacement uses atomic file replacement.
-- **Capture validation:** Rejects malformed, empty or structurally incomplete classic PCAP and PCAPNG inputs before replacing outputs. Valid snaplen-limited packet records remain supported.
-- **Comparison summary validation:** Rejects malformed or inconsistent run summaries instead of silently producing misleading comparisons. Regenerate incompatible older summaries from original evidence when necessary.
-- **PCAP compatibility:** Corrects recognition of big-endian nanosecond classic PCAP captures.
-- **Regression coverage:** Expanded from 55 to 164 passing tests in the release candidate, retaining the original four test modules.
-
-## Features
-
-- **Log triage (plain & rotated `.gz`):** Parses Apache `access.log` and `error.log` (including `.gz`) and records unparsed line samples.
-- **Evidence integrity & coverage gating:** Rejects zero-evidence `analyze` runs, requires at least one source in `import-stats` with input-derived `source_type` and `collector_tool` metadata, excludes logs below 50% nonblank parse coverage from scoring and rankings, normalizes `null` socket/PCAP sections, and guards `diff` comparisons involving `insufficient_evidence` runs.
-- **Top-N offender summary (`--top-n`):** Highlights the top source IPs, request paths, and `error.log` levels during `analyze`, stored additively under `top_offenders` in `summary.json` and rendered as Markdown tables in `report.md` (default: `5`; access log IPs/paths capped at `10`).
-- **Decoupled DoS scoring:** Tracks HTTP `5xx` counts (`elevated_http_5xx`) separately from `error.log` error entries (`elevated_error_log_entries`), alongside socket and PCAP telemetry.
-- **Socket & PCAP correlation:** Merges `ss -s` summaries (`estab`, `timewait`, `synrecv` when reported) and classic `.pcap` rates into `stats.json` with SHA-256 source hashing.
-- **Safe forensic outputs:** Reads source evidence without modifying it; blocks existing output overwrites unless `--force` is passed, and rejects input-output collisions regardless of `--force`.
-- **Run comparison (`--format json|md`):** Compares baseline vs. incident runs via `webfx diff` to report comparable score deltas, `new_signals`, `resolved_signals`, `unassessable_signals`, and comparison status in JSON (default) or Markdown table format (`--format md`).
+The three commands are unchanged. The new `--log-timezone` option is optional. **Re-analyze both sets of original evidence with v1.2.0 before comparing a new run with an older baseline.**
 
 ## Installation
 
-Requires Python 3.9 or later on Linux. No third-party runtime Python dependencies are required.
-
-**Ubuntu / Debian prerequisites:** If `./install.sh` fails while creating `/opt/webfx-venv` (`ensurepip`) or building package metadata (`bdist_wheel`), install the venv package and `pip` first:
+Use Linux and Python 3.9 or later. The installer creates a virtual environment under `/opt/webfx-venv` and links the CLI into `/usr/local/bin`. On Debian or Ubuntu, install the required Python packaging tools if needed.
 
 ```bash
-sudo apt update && sudo apt install -y python3-venv python3-pip
+sudo apt update && sudo apt install -y python3-venv python3-pip python3-setuptools python3-wheel
 ```
 
 ```bash
@@ -45,59 +32,134 @@ webfx -v
 webfx -h
 ```
 
-## Uninstallation
+For an existing checkout, update the source and rerun `./install.sh`. Confirm that `webfx -v` reports 1.2.0. To remove the installation, run `./uninstall.sh`.
+
+## First analysis
+
+Work from copies. Keep a separate directory for each observation period. The following example assumes you have permission to read the Apache files on the source server. Use a fresh directory each time.
 
 ```bash
-./uninstall.sh
+mkdir evidence_incident
+cp -p /var/log/apache2/access.log evidence_incident/
+cp -p /var/log/apache2/error.log evidence_incident/
+cp -p /etc/apache2/apache2.conf evidence_incident/
+webfx analyze --access evidence_incident/access.log \
+  --error evidence_incident/error.log --conf evidence_incident/apache2.conf \
+  --log-timezone +07:00 --out runs/first
 ```
 
-## Usage Workflow
+Use `+07:00` only if that was the server's UTC offset during the incident. Omit the option if unknown. Review `runs/first/report.md` and retain `runs/first/summary.json` for comparisons. Either log can be used on its own. The CLI also reads gzip-compressed logs ending in `.gz`.
+
+## Full workflow
+
+1. Prepare two separate sets of evidence from comparable periods. Each directory in this example contains the three Apache files, a saved `ss -s` snapshot named `socket_statistics.txt` and a previously collected classic PCAP. An `ss -s` snapshot taken later describes that later moment.
+2. Import either or both network files for each period. Skip this step for log-only analysis and omit `--pcap-summary` in step 3.
+3. Analyze both periods with their correct server offsets. The example assumes UTC+07:00 for both.
+4. Compare the results. All deltas equal run B minus run A.
 
 ```bash
-mkdir -p evidence_baseline evidence_incident runs/baseline runs/incident
-webfx import-stats --ss evidence_baseline/socket_statistics.txt --pcap evidence_baseline/baseline.pcap --out evidence_baseline/stats.json
-webfx analyze --access evidence_baseline/access.log --error evidence_baseline/error.log --conf evidence_baseline/apache2.conf --pcap-summary evidence_baseline/stats.json --out runs/baseline --top-n 5
-webfx import-stats --ss evidence_incident/socket_statistics.txt --pcap evidence_incident/incident.pcap --out evidence_incident/stats.json
-webfx analyze --access evidence_incident/access.log --error evidence_incident/error.log --conf evidence_incident/apache2.conf --pcap-summary evidence_incident/stats.json --out runs/incident --top-n 5
+webfx import-stats --ss evidence_baseline/socket_statistics.txt \
+  --pcap evidence_baseline/baseline.pcap --out evidence_baseline/stats.json
+
+webfx import-stats --ss evidence_incident/socket_statistics.txt \
+  --pcap evidence_incident/incident.pcap --out evidence_incident/stats.json
+
+webfx analyze --access evidence_baseline/access.log --error evidence_baseline/error.log \
+  --conf evidence_baseline/apache2.conf --pcap-summary evidence_baseline/stats.json \
+  --log-timezone +07:00 --out runs/baseline --top-n 5
+
+webfx analyze --access evidence_incident/access.log --error evidence_incident/error.log \
+  --conf evidence_incident/apache2.conf --pcap-summary evidence_incident/stats.json \
+  --log-timezone +07:00 --out runs/incident --top-n 5
+
 webfx diff --run-a runs/baseline --run-b runs/incident
 webfx diff --run-a runs/baseline --run-b runs/incident --format md
 ```
 
-Add `--force` to `import-stats` or `analyze` when intentionally overwriting existing outputs. This never authorizes overwriting source evidence.
+| Command | Inputs | Output |
+| --- | --- | --- |
+| `import-stats` | At least one of `--ss` and `--pcap` | Network statistics and source hash metadata in `stats.json` |
+| `analyze` | At least one of `--access`, `--error`, `--conf`, `--pcap-summary` | `report.md` for review and `summary.json` for automation |
+| `diff` | `--run-a` and `--run-b` directories containing summaries | JSON on stdout, or Markdown with `--format md` |
 
-### Interpreting results
+Use `--top-n` with a positive integer to control ranked entries and the number of suspicious windows shown in the report. The default is 5. The JSON timeline retains all eligible windows. The ranking limit never changes the score.
 
-- `stats.json`: imported network/socket telemetry and source hashing metadata.
-- `summary.json`: structured artifacts, evidence quality, heuristic DoS score, signals and offender rankings.
-- `report.md`: human-readable triage summary.
-- `diff`: baseline/incident comparison in JSON or Markdown. A `null` delta means it cannot be reliably assessed, not that there was no change. `unassessable_signals` are not confirmed resolved or newly detected.
+Existing outputs are protected by default. `--force` allows intentional output replacement. WebFX rejects output aliases of input evidence, including hard links and symbolic links. Each forced replacement is atomic per file. Use fresh run directories to preserve previous reports.
 
-Check evidence coverage and warnings before interpreting any score. A standalone `analyze` run may still score partially parsed logs that meet the 50% coverage threshold; `diff` applies stricter comparison rules. A low score is not proof that an attack did not occur.
+## Read the evidence first
 
-## Development & Tests
+- **Coverage.** WebFX calculates parse coverage for each log using nonblank records. A log needs at least one parsed record and at least 50% coverage to contribute to scoring or rankings. Time-based rules also require valid timestamps on at least 50% of nonblank records. The raw counts determine eligibility before rounding. Check `data_quality.logs`, `eligible_for_scoring`, `eligible_for_timing` and `timeline.warnings` together.
+- **Status.** `ok`, `partial` and `insufficient_evidence` describe the supplied evidence. A successful command can produce an unscored report. Configuration alone cannot establish activity. Missing measurements appear as `null` in JSON and `N/A` in Markdown.
+- **Time.** WebFX reads common Apache access dates, Apache error timestamps with optional fractions and ISO-style dates. A recorded offset takes precedence. `--log-timezone` accepts `UTC`, `+07:00` or a fixed negative offset such as `--log-timezone=-0500`. Without an offset, each unzoned log has its own local clock. Such entries can reveal bursts within that log but cannot be joined to a different source.
+- **Windows.** Seconds and minutes use fixed calendar boundaries. A minute includes second 00 through 59. Out-of-order entries are grouped by their timestamps. The peak request rate is the largest number observed in any single second. Missing minutes are left unknown. Fixed boundaries can split a burst.
+- **Attribution.** WebFX uses the access log's first field and the Apache error log's client field. It normalizes IPv4, IPv6 and IPv4-mapped IPv6 addresses. Bracketed IPv6 disambiguates ports. An ambiguous bare value that is itself valid IPv6 is treated as an address. Peer matches indicate the same address and UTC minute. They cannot establish a person's identity or a one-to-one request match. Proxies, CDNs and NAT can pool many users behind one address.
+- **Network time.** Only aligned UTC PCAP buckets join timed logs. The schema 1.0 layout can store socket counts in the last packet bucket. WebFX always evaluates each `ss -s` snapshot separately because it lacks a capture timestamp. Unaligned packet measurements are also evaluated separately.
 
-Run the regression suite from the repository root with `pytest` installed (development dependency only):
+### Reading a timeout investigation
+
+Suppose one minute contains 35 header and 65 body read timeouts logged by `reqtimeout` under `AH01382`. The access log has 40 HTTP 408 responses and no 5xx responses. WebFX shows all three counts, flags possible slow HTTP activity and awards **40 timeout points once**. The peak timeout metric takes the larger count, 100. This is an observation count. The exact number of distinct requests is unknown.
+
+HTTP 408 alone can flag a timeout spike. Only a qualifying `AH01382` cluster marks a possible slow HTTP minute. Transport delays, slow clients and large uploads can produce similar evidence. Check [Apache mod_reqtimeout](https://httpd.apache.org/docs/2.4/mod/mod_reqtimeout.html) and the server's [logging configuration](https://httpd.apache.org/docs/2.4/logs.html). An error log that omits `reqtimeout:info` may hide these events.
+
+## Scoring policy
+
+WebFX calculates a separate activity score for each observed minute, each untimed packet measurement and each socket snapshot. It uses the strongest single observation, adds any applicable configuration points once, then caps the total at 100. Signals in other minutes are still listed. Their points do not stack across time.
+
+| Observation | Trigger | Points |
+| --- | --- | ---: |
+| HTTP volume | At least 1,000 requests in a minute, 100 in one second, or 600 in a minute with at least 30 active seconds | 25 once |
+| Concentrated requests | At least 100 requests in a minute and at least 60% from one peer | 20 |
+| HTTP server errors | At least 20 HTTP 5xx responses in a minute | 15 |
+| Apache errors | At least 20 error-level entries in a minute, excluding recognized request timeouts | 10 |
+| Request timeouts | At least 20 HTTP 408 responses or 20 combined AH01382 header and body timeouts in a minute | 40 once |
+| Initial TCP SYN rate | At least 50 per second | 20 |
+| Packet rate | At least 15,000 packets per 60-second bucket | 10 |
+| Established TCP sockets | At least 300 in one snapshot | 20 |
+| TIME_WAIT | At least 150 in one snapshot | 10 |
+| SYN_RECV | At least 50 in one snapshot | 20 |
+| Apache configuration | `Timeout` at least 60 seconds or `KeepAliveTimeout` at least 10 seconds, with activity evidence | 10 once |
+
+When time coverage fails, a separate count of at least 20 untimed generic error entries can contribute 10 points. That count cannot be joined to another observation. Untimed-only errors are labeled separately. An access or timeout log with insufficient timing and no other usable observation cannot establish a baseline.
+
+The standard verdict bands are **0â€“39** low / baseline signal, **40â€“69** moderate DoS signal and **70â€“100** strong DoS signal. These are provisional triage thresholds. A score of 80 does not mean an 80% probability of attack. Validate each finding against the server's normal workload, collection period and operational context.
+
+### JSON fields for analysts
+
+| Field | What to inspect |
+| --- | --- |
+| `data_quality` | Usable evidence, warnings and per-log coverage |
+| `timeline.windows` | Minute, clock, sources, rates, timeout counts, matched peers, patterns and points |
+| `timeline.top_timeout_sources` | Separate IP rankings for HTTP 408 and AH01382 |
+| `timeline.peak_rps`, `burst_minutes`, `sustained_minutes`, `slow_http_minutes` | Peak and counts of flagged minutes |
+| `correlation.score_basis`, `score_points`, `explanations` | Which observation determined the score and why |
+| `top_offenders` | Frequent request peers, paths and error levels. Frequency alone cannot establish responsibility |
+| `deltas`, `temporal_deltas` | Comparable changes from the baseline to the incident |
+
+## Comparisons and compatibility
+
+- Existing v1.1.2 commands and supported schema 1.0 network summaries still work. Two valid v1.1.2 runs use their original aggregate scoring policy. Two v1.2.0 runs use `minute-v1`. Comparing one of each yields `not_comparable` with no score delta or signal transitions. Rebuild older or unsupported summaries from the original files.
+- `comparable` means the runs share the required evidence and scoring basis. `partial` reports independent changes only. `not_comparable` means no shared activity can be assessed. Review `comparison_notes` and `unassessable_signals` before interpreting `new_signals` or `resolved_signals`.
+- A skipped nonblank log entry, missing timestamp or incompatible clock suppresses dependent comparisons and the overall score delta. Missing IPs or network fields can also prevent comparisons. An unavailable observation cannot prove a signal resolved.
+- `diff` checks the stored evidence, minute totals, policy, timeline, score and verdict for consistency. It cannot authenticate the files or establish that the collection periods were equivalent.
+
+## Limitations
+
+- Standard Apache access and module-level error formats are supported. Custom or virtual-host-prefixed formats may reduce coverage. The configuration reader checks selected directives in the supplied file. It does not expand includes or model virtual hosts.
+- A fixed UTC offset cannot reconstruct daylight-saving transitions or correct clock drift. Account for server clock differences before combining evidence.
+- Classic PCAP provides packet counts. SYN parsing is limited to supported Ethernet/IPv4/TCP headers. PCAPNG is structurally checked and used for metadata only. Validate large captures separately since capture import reads the file into memory.
+- The combined network source hash is derived from the SHA-256 digests of the supplied network files. Hash and preserve original evidence separately, including Apache logs and configuration. Summary validation and hashes alone cannot establish chain of custody.
+- WebFX supports investigation. It cannot confirm intent, perform mitigation or rule out an attack from a low score. Archived runs can contain sensitive IP addresses and request paths.
+
+## Development and tests
+
+Run the suite from the project root with pytest installed as a development dependency.
 
 ```bash
 PYTHONPATH=src pytest -v tests/
 ```
 
-The v1.1.2 merged candidate passed **164/164 regression tests** across `test_cli.py`, `test_evidence_quality.py`, `test_log_coverage.py`, and `test_socket_summary.py`. Passing tests do not establish production detection accuracy or guarantee the absence of defects.
+The tests cover the CLI, evidence quality, coverage thresholds, socket summaries, timing, timeout attribution and comparisons. They use synthetic inputs. No live attack traffic is required.
 
-## Limitations
+## License and feedback
 
-- **Scope & validation:** Designed for rapid lab and incident triage, not formally validated for evidentiary or court use. Read-only by design (no mitigation or full payload reconstruction).
-- **Heuristic correlation:** DoS scoring highlights patterns without time-bucketed burst correlation; confirming a Layer 4 SYN flood vs. a Layer 7 HTTP DoS still requires inspecting raw packet flags (`SYN`/`ACK`) and live socket states (`SYN-RECV`).
-- **Telemetry & format gaps:** `pcapng` captures are flagged with a warning in `report.md` and skip packet/SYN rate bucketing (convert to classic `.pcap` if needed). `synrecv` visibility depends on kernel/`ss -s` formatting (omitted measurements remain `null` / `N/A`), and reverse proxies/CDNs or sub-second spikes may not be fully visible in logs and snapshots.
-- **Capture validation limits:** Structural validation cannot detect missing whole records at valid file boundaries or establish capture authenticity. PCAPNG remains metadata-only; classic PCAP packet/SYN telemetry has protocol and link-layer limitations.
-- **Known outstanding issues:** Empty or invalid socket summaries, nonpositive `--top-n` values, Apache directive case sensitivity, and rounding near the source-IP concentration threshold remain areas for future fixes.
-- **Comparison limits:** Comparable evidence types do not establish identical collection periods, capture completeness or equivalent network conditions. Source hashes support integrity checks but do not establish chain of custody or authenticity on their own.
-
-## License
-
-MIT — see [LICENSE.md](LICENSE.md).
-
-## Releases & Feedback
-
-- Releases: [GitHub Releases](https://github.com/kurniawanpputra/webfx/releases)
-- Issues / Feedback: [GitHub Issues](https://github.com/kurniawanpputra/webfx/issues)
+[MIT License](LICENSE.md) Â· [GitHub releases](https://github.com/kurniawanpputra/webfx/releases) Â· [Report an issue](https://github.com/kurniawanpputra/webfx/issues)

@@ -361,7 +361,8 @@ def test_missing_config_does_not_resolve_timeout(tmp_path, capsys):
 
 
 def _access_records():
-    return [f'192.0.2.{i%100+1} - - [24/Dec/2026:09:00:00 +0700] "GET / HTTP/1.1" '
+    # Isolate the 1,000/min threshold without triggering the independent 100/s rule.
+    return [f'192.0.2.{i%100+1} - - [24/Dec/2026:09:00:{i%12:02d} +0700] "GET / HTTP/1.1" '
             f'{503 if i < 20 else 200} 0\n' for i in range(1000)]
 
 
@@ -541,3 +542,107 @@ def test_input_symlink_to_regular_output(tmp_path):
     before = dest.read_bytes()
     assert main(["import-stats", "--ss", str(source), "--out", str(dest), "--force"]) == 1
     assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--top-n", "0"), ("--top-n", "-2"),
+    ("--log-timezone", "+24:00"), ("--log-timezone", "+07:60"),
+    ("--log-timezone", "Jakarta"), ("--log-timezone", ""),
+])
+def test_bad_parameters_preserve_previous_run(tmp_path, capsys, option, value):
+    root = _make_run(tmp_path / "a", access=_BUSY)
+    before = {path: path.read_bytes() for path in root.iterdir()}
+    assert main(["analyze", "--access", str(root / "access.log"), "--out", str(root),
+                 "--force", option, value]) == 1
+    assert option in capsys.readouterr().err
+    assert before == {path: path.read_bytes() for path in root.iterdir()}
+
+
+@pytest.mark.parametrize("timeout,keepalive,points", [
+    ("60", "9", 10), ("59", "10", 10), ("59", "9999ms", 0), ("59", "10000ms", 10),
+    ("nan", "inf", 0), ("-1", "0", 0),
+])
+def test_directive_names_ignore_case(tmp_path, timeout, keepalive, points):
+    conf = f"# Timeout 60\ntImEOuT {timeout}\nKEEPALIVE on\nkeepaliveTIMEOUT {keepalive}\n"
+    path = _make_run(tmp_path / "sample", access=_BUSY, conf=conf)
+    summary = json.loads((path / "summary.json").read_text())
+    parsed = summary["artifacts"]["apache_conf"]
+    assert parsed["directives"]["Timeout"] == timeout
+    assert parsed["directives"]["KeepAliveTimeout"] == keepalive
+    assert "keepalive_enabled" in parsed["risk_flags"]
+    assert summary["correlation"]["dos_score"] == 60 + points
+
+
+@pytest.mark.parametrize("field,value", [
+    ("timeline.peak_rps", 0), ("timeline.windows", []), ("timeline.clocks", {}),
+    ("correlation.policy", "unknown"), ("correlation.score_points", {}),
+    ("correlation.score_basis", "somewhere"), ("correlation.telemetry_peaks", {}),
+    ("version", "1.1.2"), ("version", "2.0.0"), ("top_n", 0), ("log_timezone", "??"),
+    ("artifacts.access_log.minutes", []), ("artifacts.access_log.top_ip_share", 0.5999),
+    ("artifacts.apache_conf.risk_flags", []),
+])
+def test_inconsistent_timeline_rejected(tmp_path, capsys, field, value):
+    root = _make_run(tmp_path / "run", access=_BUSY, conf="timeout 70")
+    file = root / "summary.json"
+    data = json.loads(file.read_text())
+    node = data
+    *parents, key = field.split(".")
+    for name in parents:
+        node = node[name]
+    node[key] = value
+    file.write_text(json.dumps(data))
+    _compare_runs(capsys, root, root, expected=1)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("start", "2026-12-24T02:01:01Z"), ("count", -10), ("top_count", 1201),
+    ("active_seconds", 90), ("peak_rps", True), ("status_5xx", 0),
+    ("matched", {"bad_ip": 1}), ("peers", {"192.0.2.1": 10}),
+])
+def test_inconsistent_minutes_rejected(tmp_path, capsys, field, value):
+    root = _make_run(tmp_path / "run", access=_BUSY)
+    file = root / "summary.json"
+    data = json.loads(file.read_text())
+    data["artifacts"]["access_log"]["minutes"][0][field] = value
+    file.write_text(json.dumps(data))
+    _compare_runs(capsys, root, root, expected=1)
+
+
+def test_cross_version_policy_and_legacy_comparisons(tmp_path, capsys):
+    # Minimal v1.1.2 socket run, including the original correlation fields.
+    def legacy(name, count):
+        path = tmp_path / name
+        path.mkdir()
+        high = count >= 300
+        obj = {
+            "tool": "webfx", "version": "1.1.2",
+            "artifacts": {"pcap_summary": {"buckets": [{"sockets": {"estab": count}}]}},
+            "correlation": {
+                "dos_score": 20 if high else 0, "verdict": "low / baseline signal",
+                "signals": ["high_established_tcp_sockets"] if high else [],
+                "telemetry_peaks": {"max_established_tcp": count, "max_time_wait_tcp": None,
+                                    "max_syn_recv_tcp": None, "peak_syn_rate_per_sec": None,
+                                    "peak_pkt_rate_per_sec": None}
+            }
+        }
+        (path / "summary.json").write_text(json.dumps(obj))
+        return path
+
+    old_a, old_b = legacy("one", 0), legacy("two", 300)
+    new = _make_run(tmp_path / "new", sockets={"estab": 0})
+    assert _compare_runs(capsys, old_a, old_b)["deltas"]["dos_score"] == 20
+    for a, b in ((old_b, new), (new, old_b)):
+        data = _compare_runs(capsys, a, b)
+        assert data["comparison_status"] == "not_comparable"
+        assert data["new_signals"] is None and data["resolved_signals"] is None
+        assert data["deltas"]["dos_score"] is None
+        assert "Different scoring policies" in _compare_runs(capsys, a, b, "md")
+
+
+def test_help_and_version(capsys):
+    for args, expected in [(["-v"], "webfx 1.2.0"), (["-h"], "--log-timezone"),
+                           (["analyze", "-h"], "AH01382"), (["diff", "-h"], "v1.1.2"),
+                           (["import-stats", "-h"], "PCAPNG")]:
+        with pytest.raises(SystemExit) as exit_code:
+            main(args)
+        assert exit_code.value.code == 0 and expected in capsys.readouterr().out

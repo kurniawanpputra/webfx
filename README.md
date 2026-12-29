@@ -1,10 +1,20 @@
 # webfx
 
-**Read-only Linux incident triage CLI · v1.2.0**
+**Read-only Linux incident triage CLI · v1.2.1**
 
 WebFX helps you investigate possible denial-of-service (DoS) incidents on Apache servers. It reads existing evidence, highlights busy minutes and request timeouts, and shows what changed between a baseline and an incident. It runs offline with the Python standard library.
 
 Maintained by **Kurniawan Pratama Putra**.
+
+## What's new in v1.2.1
+
+- Keep classic-PCAP SYN measurements unknown (`null`) whenever any packet in a time bucket lacks supported headers needed to classify its TCP flags. Packet and byte counts remain available.
+- Record `syn_observation_complete` and `syn_unclassified_packets` at capture and bucket level so investigators can see when SYN visibility is incomplete.
+- Set `new_conn_rate_per_sec` to `null`; packet counts alone cannot establish how many new TCP connections were created.
+- Prevent `diff` from treating an unobservable SYN signal as resolved or assigning a numeric score delta when SYN measurement completeness differs between runs.
+- Clarify PCAP measurement semantics and normalize this README as UTF-8 text.
+
+No CLI commands, arguments or scoring thresholds changed in this maintenance release. **Re-import PCAP evidence and re-analyze both periods with v1.2.1 before comparing them.** Older v1.2.0 `stats.json` files may contain zero-filled SYN measurements and cannot recover packet-header visibility from the original capture.
 
 ## What's new in v1.2.0
 
@@ -13,10 +23,8 @@ Maintained by **Kurniawan Pratama Putra**.
 - See which client IPs appear in both logs during the same UTC minute. Inspect the exact observation and points behind the score.
 - Compare peak request rates, timeout totals and flagged minutes across runs. WebFX withholds score changes across incompatible policies.
 - Reject malformed or empty `ss -s` snapshots and nonpositive `--top-n` values. Read supported Apache directives regardless of case. Compare the 60% concentration threshold using exact counts.
-- Mark SYN-rate analysis unavailable when truncated or unsupported packet headers prevent classification. Keep packet counts usable, but never interpret missing TCP flags as zero SYNs. Leave `new_conn_rate_per_sec` unavailable because packet volume alone cannot identify new connections.
-- Keep SYN-rate measurements unavailable when captured headers are insufficient, rather than treating hidden TCP flags as zero. Do not infer new TCP connections from packet counts.
 
-The three commands are unchanged. The new `--log-timezone` option is optional. **Re-analyze both sets of original evidence with v1.2.0 before comparing a new run with an older baseline.**
+The three commands remain unchanged. The optional `--log-timezone` argument was introduced in v1.2.0. Use the correct server offset when aligning unzoned log timestamps.
 
 ## Installation
 
@@ -34,7 +42,7 @@ webfx -v
 webfx -h
 ```
 
-For an existing checkout, update the source and rerun `./install.sh`. Confirm that `webfx -v` reports 1.2.0. To remove the installation, run `./uninstall.sh`.
+For an existing checkout, update the source and rerun `./install.sh`. Confirm that `webfx -v` reports 1.2.1. To remove the installation, run `./uninstall.sh`.
 
 ## First analysis
 
@@ -133,6 +141,7 @@ The standard verdict bands are **0–39** low / baseline signal, **40–69** mod
 | `timeline.windows` | Minute, clock, sources, rates, timeout counts, matched peers, patterns and points |
 | `timeline.top_timeout_sources` | Separate IP rankings for HTTP 408 and AH01382 |
 | `timeline.peak_rps`, `burst_minutes`, `sustained_minutes`, `slow_http_minutes` | Peak and counts of flagged minutes |
+| `pcap_summary.pcap.syn_observation_complete`, `pcap_summary.pcap.syn_unclassified_packets` | Capture-wide SYN visibility and total unclassified frames |
 | `pcap_summary.buckets[].pcap.syn_observation_complete`, `syn_unclassified_packets` | Whether SYN flags could be classified in every packet in that minute |
 | `pcap_summary.buckets[].pcap.new_conn_rate_per_sec` | `null`; packet counts alone do not identify new TCP connections |
 | `correlation.score_basis`, `score_points`, `explanations` | Which observation determined the score and why |
@@ -141,7 +150,7 @@ The standard verdict bands are **0–39** low / baseline signal, **40–69** mod
 
 ## Comparisons and compatibility
 
-- Existing v1.1.2 commands and supported schema 1.0 network summaries still work. Two valid v1.1.2 runs use their original aggregate scoring policy. Two v1.2.0 runs use `minute-v1`. Comparing one of each yields `not_comparable` with no score delta or signal transitions. Rebuild older or unsupported summaries from the original files.
+- Supported v1.1.2 summaries can be read with their legacy aggregate scoring policy. v1.2.1 summaries use `minute-v1`. v1.2.0 summaries must be regenerated from the original evidence: their older PCAP importer could record an apparent zero when TCP flags were not visible. Do not reuse v1.2.0 `stats.json` files for corrected SYN analysis. Different scoring policies are not score-comparable.
 - `comparable` means the runs share the required evidence and scoring basis. `partial` reports independent changes only. `not_comparable` means no shared activity can be assessed. Review `comparison_notes` and `unassessable_signals` before interpreting `new_signals` or `resolved_signals`.
 - A skipped nonblank log entry, missing timestamp or incompatible clock suppresses dependent comparisons and the overall score delta. Missing IPs or network fields can also prevent comparisons. An unavailable observation cannot prove a signal resolved.
 - `diff` checks the stored evidence, minute totals, policy, timeline, score and verdict for consistency. It cannot authenticate the files or establish that the collection periods were equivalent.
@@ -150,7 +159,7 @@ The standard verdict bands are **0–39** low / baseline signal, **40–69** mod
 
 - Standard Apache access and module-level error formats are supported. Custom or virtual-host-prefixed formats may reduce coverage. The configuration reader checks selected directives in the supplied file. It does not expand includes or model virtual hosts.
 - A fixed UTC offset cannot reconstruct daylight-saving transitions or correct clock drift. Account for server clock differences before combining evidence.
-- Classic PCAP provides packet counts. SYN-rate analysis is reported only when every frame in a time bucket has enough supported Ethernet/IPv4/TCP header data to classify it; otherwise the SYN rate is `null` and the report carries a warning. Unsupported or truncated headers must not be interpreted as zero SYNs. `new_conn_rate_per_sec` is `null` because packet counts alone cannot establish new TCP connections. PCAPNG is structurally checked and used for metadata only. Validate large captures separately since capture import reads the file into memory.
+- Classic PCAP provides packet counts and byte totals. A bucket SYN rate is reported only when every frame in that bucket has enough supported Ethernet/IPv4/TCP header data to classify its SYN flags. If any frame is unsupported or truncated, that bucket SYN rate is `null`; `syn_unclassified_packets` reports how many frames could not be classified. This does not turn an unknown measurement into zero. `new_conn_rate_per_sec` is `null` because packet counts alone cannot establish new TCP connections. PCAPNG is structurally checked and used for metadata only. Validate large captures separately since capture import reads the file into memory.
 - The combined network source hash is derived from the SHA-256 digests of the supplied network files. Hash and preserve original evidence separately, including Apache logs and configuration. Summary validation and hashes alone cannot establish chain of custody.
 - WebFX supports investigation. It cannot confirm intent, perform mitigation or rule out an attack from a low score. Archived runs can contain sensitive IP addresses and request paths.
 

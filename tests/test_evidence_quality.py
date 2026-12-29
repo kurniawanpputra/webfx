@@ -194,7 +194,7 @@ def test_unzoned_logs_and_explicit_zones_raise_no_conflict(tmp_path):
     assert data["data_quality"]["warnings"] == []
 
 
-@pytest.mark.parametrize("version,code", [("1.4.0", 0), ("1.3.0", 1), ("1.5.0", 1)])
+@pytest.mark.parametrize("version,code", [("1.4.0", 0), ("1.4.1", 0), ("1.3.0", 1), ("1.5.0", 1)])
 def test_only_releases_with_the_same_scoring_are_accepted(tmp_path, version, code):
     a, b = tmp_path / "a", tmp_path / "b"
     analyze_text(a, access=traffic(5))

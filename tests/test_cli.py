@@ -682,6 +682,7 @@ def test_sample_evidence_gives_the_documented_result(tmp_path):
     commands = text.split("```bash\n")[1].split("```")[0].replace("webfx ", f"'{sys.executable}' -m webfx.cli ")
     result = _shell("set -e\n" + commands, tmp_path)
     assert result.returncode == 0, result.stderr
+    assert "from its own report: **strong dos signal** (score: 100/100)" in result.stdout
     incident = json.loads((tmp_path / "runs" / "incident" / "summary.json").read_text())
     corr = incident["correlation"]
     assert f"score: {corr['dos_score']}/100" in text and corr["verdict"] == "strong dos signal"

@@ -18,6 +18,6 @@ The incident gets a strong DoS signal (score: 100/100). Open `runs/incident/repo
 - **Effect:** Apache reached `MaxRequestWorkers` in the first minute.
 - **Caution:** the notes under the verdict say what the score cannot settle.
 
-`diff` reports `partial` because the normal morning has no network evidence to compare.
+`diff` starts with the same strong score, then lists what changed. It reports `partial` because the normal morning has no network evidence to compare. The lower score further down is the incident judged on its own, without the normal morning.
 
 To start over, delete the `runs` directory. `make_examples.py` rebuilds the evidence.

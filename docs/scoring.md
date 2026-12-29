@@ -83,6 +83,7 @@ The standard verdict bands are **0–39** low / baseline signal, **40–69** mod
 | `timeline.capacity_events`, `critical_entries` | Apache capacity exhaustion and `crit`, `alert` or `emerg` entries |
 | `top_offenders` | Frequent request peers, paths and error levels. Frequency alone cannot establish responsibility |
 | `incident_against_baseline` | From `diff`: run B scored against run A, when the runs are `comparable` |
+| `incident_report` | From `diff`: the score in the incident's own report if it used `--baseline`. `used_run_a` tells whether that baseline was run A |
 | `deltas`, `temporal_deltas` | Comparable changes from the baseline to the incident |
 
 ## Read the evidence first

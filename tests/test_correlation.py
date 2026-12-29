@@ -578,3 +578,27 @@ def test_timeouts_just_under_the_cutoff_are_mentioned(tmp_path, count, noted):
         data = analyze_text(tmp_path / name, **texts)
         assert any(f"{count} {label}" in note for note in data["reading_notes"]) is noted
         assert data["correlation"]["dos_score"] == (40 if count == 20 else 0)
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("partial", "from its own report: **strong dos signal** (score: 100/100)"),
+    ("other", "a different baseline, `"),
+    ("without", "Incident not scored against this baseline"),
+    ("full", "scored against this baseline: **strong dos signal** (score: 100/100)"),
+])
+def test_diff_leads_with_the_score_against_a_baseline(tmp_path, capsys, case, expected):
+    base, other, incident = tmp_path / "base", tmp_path / "other", tmp_path / "incident"
+    analyze_text(base, access=traffic(5))
+    analyze_text(other, access=traffic(6))
+    options = {"partial": ["--baseline", base], "other": ["--baseline", other]}.get(case, [])
+    # Sockets exist only in the incident, so the runs are partly comparable.
+    stats = None if case == "full" else {"buckets": [{"sockets": {"estab": 400}}]}
+    analyze_text(incident, *options, access=traffic(200, status=503), stats=stats)
+    result = diff_runs(base, incident, capsys)
+    assert result["comparison_status"] == ("comparable" if case == "full" else "partial")
+    assert (result["incident_report"] or {}).get("used_run_a") is {"partial": True, "other": False}.get(case)
+    assert bool(result["reading_notes"]) is (case != "without")
+    assert main(["diff", "--run-a", str(base), "--run-b", str(incident), "--format", "md"]) == 0
+    text = capsys.readouterr().out
+    assert expected in text
+    assert text.index("ncident ") < text.index("Each run on its own, without a baseline:") < text.index("- Baseline: ")

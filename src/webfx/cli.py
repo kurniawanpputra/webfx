@@ -49,7 +49,7 @@ def _sha256_file(path: Path) -> str:
 # Share of unparsed log lines that diff accepts by default, in percent.
 MAX_UNPARSED_PCT = 2.0
 # Releases that share this version's scoring policy and summary layout.
-COMPATIBLE_VERSIONS = ("1.4.0", __version__)
+COMPATIBLE_VERSIONS = ("1.4.0", "1.4.1", __version__)
 
 
 def _utc_now() -> str:
@@ -659,6 +659,24 @@ def _timeline_markdown(timeline, corr, limit):
     return lines
 
 
+def _result_markdown(diff_data):
+    """Lead with the incident judged against a baseline, or say why that is missing."""
+    scored, report = diff_data["incident_against_baseline"], diff_data["incident_report"]
+    lines = []
+    if scored:
+        lines.append(f"- Incident scored against this baseline: **{scored['verdict']}** (score: {scored['dos_score']}/100)")
+        for name, detail in scored["score_details"].items():
+            lines.append(f"  - `{name}` (+{scored['score_points'].get(name, 0)}):{_measured(detail)}")
+    elif report:
+        which = "this baseline" if report["used_run_a"] else f"a different baseline, `{_cell(report['baseline_run'])}`"
+        score = "N/A" if report["dos_score"] is None else f"{report['dos_score']}/100"
+        lines.append(f"- Incident scored against {which}, from its own report: **{report['verdict']}** (score: {score})")
+    else:
+        lines.append("- Incident not scored against this baseline, because the runs are not fully comparable. "
+                     "Analyze the incident with `--baseline` for that score.")
+    return lines + [f"- **Note:** {note}" for note in diff_data["reading_notes"]]
+
+
 def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
     baseline = diff_data.get("baseline", {})
     incident = diff_data.get("incident", {})
@@ -668,8 +686,12 @@ def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
 
     lines = [
         f"# webfx Diff Summary (v{diff_data.get('version', __version__)})",
-        f"- Baseline: `{diff_data.get('run_a', '')}` ({baseline.get('verdict', 'unknown')}, score={_display(baseline['dos_score'])}, evidence={baseline['evidence_status']})",
-        f"- Incident: `{diff_data.get('run_b', '')}` ({incident.get('verdict', 'unknown')}, score={_display(incident['dos_score'])}, evidence={incident['evidence_status']})",
+        *_result_markdown(diff_data),
+        "",
+        "Each run on its own, without a baseline:",
+        "",
+        f"- Baseline: `{_cell(diff_data.get('run_a', ''))}` ({baseline.get('verdict', 'unknown')}, score={_display(baseline['dos_score'])}, evidence={baseline['evidence_status']})",
+        f"- Incident: `{_cell(diff_data.get('run_b', ''))}` ({incident.get('verdict', 'unknown')}, score={_display(incident['dos_score'])}, evidence={incident['evidence_status']})",
         "",
         "| Metric | Delta |",
         "| --- | ---: |",
@@ -683,12 +705,6 @@ def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
         for key, value in diff_data["temporal_deltas"].items():
             lines.append(f"| `{key}` | {_display(value)} |")
         lines.append("")
-    scored = diff_data["incident_against_baseline"]
-    if scored:
-        lines.append(f"- Incident scored against this baseline: **{scored['verdict']}** (score: {scored['dos_score']}/100)")
-        for name, detail in scored["score_details"].items():
-            lines.append(f"  - `{name}` (+{scored['score_points'].get(name, 0)}):{_measured(detail)}")
-    lines.extend(f"- **Note:** {note}" for note in diff_data["reading_notes"])
     lines.append(f"- Comparison: {diff_data['comparison_status']}")
     for warning in diff_data["comparison_notes"]:
         lines.append(f"- {warning}")
@@ -696,7 +712,7 @@ def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
         lines.append("- Skipped comparisons for partially parsed logs: " +
                      ", ".join(diff_data["incomplete_logs"]))
     if deltas["dos_score"] is None:
-        lines.append("- Score delta unavailable: review evidence, timing and scoring policy.")
+        lines.append("- Change in the scores without a baseline is unavailable: review evidence, timing and scoring policy.")
     if diff_data["unassessable_signals"]:
         skipped = ", ".join(f"`{s}`" for s in diff_data["unassessable_signals"])
         lines.append(f"- Cannot assess change: {skipped}")
@@ -951,6 +967,7 @@ class _Run:
     eligible: dict[str, Any] = dc_field(default_factory=dict)
     sources: list[str] = dc_field(default_factory=list)
     baseline_sha256: str | None = None
+    report: dict[str, Any] | None = None  # The run's own result, when it used --baseline.
 
 
 def _diff_run(data: dict[str, Any]) -> _Run:
@@ -1021,7 +1038,10 @@ def _diff_run(data: dict[str, Any]) -> _Run:
         raise ValueError("Unsupported summary version or scoring policy. Re-analyze the evidence.")
     if json.dumps(corr, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Inconsistent score, verdict or signals. Regenerate the summary.")
+    report = None
     if version in COMPATIBLE_VERSIONS and data["baseline"] is not None:
+        report = {**{k: corr[k] for k in ("dos_score", "verdict", "score_points", "signals")},
+                  "baseline_run": str(data["baseline"]["run"])}
         # Judge both runs on the same basis. diff supplies its own baseline.
         corr, timeline = rules.correlate(eligible, quality["usable_sources"], data["top_n"])
     if status == "insufficient_evidence":
@@ -1040,7 +1060,7 @@ def _diff_run(data: dict[str, Any]) -> _Run:
     return _Run(metrics, observable, fields, set(corr["signals"]), incomplete, timeline,
                 missing_ips, _partial_network_rules(artifacts, quality["usable_sources"]),
                 _unparsed_pct(quality), {k: v["unparsed_lines"] for k, v in quality["logs"].items()},
-                eligible, quality["usable_sources"], (data.get("baseline") or {}).get("summary_sha256"))
+                eligible, quality["usable_sources"], (data.get("baseline") or {}).get("summary_sha256"), report)
 
 
 def _baseline_record(path: Path) -> tuple[dict[str, Any], frozenset[str] | None]:
@@ -1164,6 +1184,9 @@ def cmd_diff(args: argparse.Namespace) -> int:
     # Runs analyzed with different --baseline values are judged alike here: both
     # were rescored without one, and the incident is then scored against run A.
     against = None
+    report = right.report
+    if report:
+        report = {**report, "used_run_a": right.baseline_sha256 == _sha256_file(sum_a_path)}
     if same_basis and left.eligible and a["policy"] == rules.POLICY:
         normal = rules.baseline_metrics(left.eligible, left.sources)
         if any(normal[name] is not None for name in rules.BASELINE_FIELDS):
@@ -1204,7 +1227,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
         "baseline": a,
         "incident": b,
         "incident_against_baseline": against,
-        "reading_notes": _reading_notes(against) if against else [],
+        "incident_report": report,
+        "reading_notes": _reading_notes(against or report) if against or report else [],
         "max_unparsed_pct": limit,
         "comparison_status": status,
         "comparison_notes": notes,
@@ -1319,7 +1343,7 @@ Maintained by {__author__} (v{__version__})
         "diff",
         help="Compare baseline and incident runs, including timed signals",
         description="Compare two summary.json files. Incompatible scores are shown as N/A. "
-                    f"Re-analyze v1.1.2, v1.2.x and v1.3.0 evidence for comparisons with v{__version__}. v1.4.0 runs can be used as they are.",
+                    f"Re-analyze v1.1.2, v1.2.x and v1.3.0 evidence for comparisons with v{__version__}. Earlier v1.4.x runs can be used as they are.",
     )
     p_diff.add_argument("--run-a", required=True, help="Baseline run directory containing summary.json")
     p_diff.add_argument("--run-b", required=True, help="Incident run directory containing summary.json")

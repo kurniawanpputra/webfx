@@ -1,6 +1,6 @@
 # webfx
 
-**Read-only Linux incident triage CLI · v1.4.1**
+**Read-only Linux incident triage CLI · v1.4.2**
 
 WebFX helps you investigate possible denial-of-service (DoS) incidents on Apache servers. It reads logs, socket snapshots and packet captures, points to the minutes that matter, and shows what changed since normal traffic. It runs offline with the Python standard library.
 

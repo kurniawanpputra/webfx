@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.2
+
+Scoring is unchanged, and results from earlier 1.4.x releases can be used as they are.
+
+- **Clearer `diff`.** The Markdown output now starts with the incident's score against a baseline. If the runs are only partly comparable, it shows the score from the incident's own report instead of leaving it out. The scores of each run without a baseline are labeled as such.
+- `diff` JSON adds `incident_report`, the incident's own result when it was analyzed with `--baseline`.
+- GitHub tests use Ubuntu 24.04, which still provides Python 3.9.
+
 ## 1.4.1
 
 Scoring is unchanged, and v1.4.0 results can be used with `diff` and `--baseline` as they are.

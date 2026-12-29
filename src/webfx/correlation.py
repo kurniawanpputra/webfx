@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+from statistics import median
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .timeline import MIN_LOG_COVERAGE_PCT, canonical_ip, minute_key, timing_eligible
 
-POLICY = "minute-v2"
+POLICY = "minute-v3"
 TIMEOUT_THRESHOLD = 20
 VOLUME = "high_http_request_volume"
 CONCENTRATION = "concentrated_source_ip"
@@ -17,6 +18,8 @@ FIVE_XX = "elevated_http_5xx"
 ERRORS = "elevated_error_log_entries"
 CRITICAL = "critical_apache_errors"
 CAPACITY = "apache_capacity_exhausted"
+AUTOMATED = "automated_traffic_pattern"
+NEW_SOURCES = "surge_from_new_networks"
 CONFIG = "slow_read_vulnerable_timeout_config"
 HTTP_TIMEOUT = "elevated_http_408"
 REQ_TIMEOUT = "request_timeout_burst"
@@ -27,7 +30,7 @@ IP_ERROR = "concentrated_reqtimeout_source"
 SYN = "elevated_syn_rate"
 PACKETS = "high_packet_rate"
 SYN_FLOOR = 50
-ACCESS_RULES = {VOLUME, CONCENTRATION, FIVE_XX, HTTP_TIMEOUT, IP_408}
+ACCESS_RULES = {VOLUME, CONCENTRATION, FIVE_XX, HTTP_TIMEOUT, IP_408, AUTOMATED, NEW_SOURCES}
 ERROR_RULES = {ERRORS, CRITICAL, CAPACITY, REQ_TIMEOUT, HEADER, BODY, IP_ERROR}
 PCAP_RULES = {SYN, PACKETS}
 # signal: (floor, points at the floor, maximum points, multiple of the floor that earns the maximum)
@@ -50,10 +53,28 @@ SCALES = {
 # With a baseline, a signal needs GROWTH_MIN times the baseline peak. GROWTH_FULL earns the maximum.
 GROWTH_MIN = 2
 GROWTH_FULL = 20
-BASELINE_FLOORS = {"requests": 300, "peak_rps": 50}
+BASELINE_FLOORS = {"requests": 200, "peak_rps": 50}
 BASELINE_MAXIMUM = {VOLUME: (15, 70), SYN: (20, 70)}
 # Heavy traffic alone looks the same as a popular site. Without a baseline or
 # one of these symptoms, the score stays below the strong band.
+# How the traffic is made up, compared with normal minutes. Two or more changes
+# at once suggest software rather than the usual visitors.
+MIX_POINTS = {2: 20, 3: 40, 4: 50}
+NEW_SOURCES_POINTS = 10
+MIX_FLOOR = 200          # requests in the judged minute
+MIX_NORMAL_REQUESTS = 30  # smallest minute that says anything about normal traffic
+MIX_NORMAL_MINUTES = 60   # minutes needed before a log can serve as its own reference
+MIX_FIELDS = ("top_path", "distinct_paths", "top_agent", "no_referer", "new_networks")
+MIX_LABELS = {
+    "path": "requests concentrate on one path, or spread over unusually many",
+    "agent": "one user agent dominates",
+    "referer": "requests lack a referer",
+    "networks": "requests come from networks not seen before",
+}
+# Volume that grew less than this, with an unchanged mix, fits a busy day.
+SURGE_GROWTH = 10
+SURGE_FACTOR = 0.6
+MIN_ERROR_SHARE = 0.01
 SYMPTOMS = {FIVE_XX, HTTP_TIMEOUT, REQ_TIMEOUT, CAPACITY, "elevated_syn_recv_sockets"}
 UNCORROBORATED_MAX = 69
 SOCKET_RULES = {
@@ -63,14 +84,18 @@ SOCKET_RULES = {
 }
 BASELINE_FIELDS = ("requests", "peak_rps", "status_5xx", "status_408", "errors", "critical", "capacity",
                    "reqtimeout", "syn_rate_per_sec", "packets", "estab", "time_wait", "syn_recv")
+BASELINE_SHARES = ("status_5xx_share", "status_408_share")
 EXPLANATIONS = {
     VOLUME: "Requests per minute or per second reached the volume trigger. Points grow with volume.",
     CONCENTRATION: "One peer supplied at least 60% of 100 or more requests in a minute.",
-    FIVE_XX: "At least 20 server error responses in a minute.",
+    FIVE_XX: "At least 20 server error responses in a minute, and at least 1% of requests.",
+    AUTOMATED: "The make-up of the traffic changed in at least two ways at once. "
+               "Crawlers, monitoring and app campaigns can do this too.",
     ERRORS: "At least 20 error-level entries excluding recognised request timeouts.",
     CRITICAL: "At least one crit, alert or emerg entry. Check the cause, which may be unrelated to load.",
     CAPACITY: "Apache reported that it reached MaxRequestWorkers or filled its scoreboard. "
               "Clients may have been refused. Apache logs this once, not per refused request.",
+    NEW_SOURCES: "Volume grew and an unusual share came from networks absent from the baseline.",
     CONFIG: "Timeout >= 60 s or KeepAliveTimeout >= 10 s. This is context only.",
     HTTP_TIMEOUT: "At least 20 HTTP 408 responses in a minute.",
     REQ_TIMEOUT: "At least 20 AH01382 header/body timeouts in a minute. Investigate possible slow HTTP activity.",
@@ -158,7 +183,9 @@ def syn_undecided(row):
 def baseline_metrics(artifacts, sources):
     """Peak normal activity from a baseline run. None marks an unusable measurement."""
     result: dict[str, Any] = dict.fromkeys(BASELINE_FIELDS)
+    result.update(dict.fromkeys(BASELINE_SHARES))
     result["dominant_peers"] = []
+    result["mix"] = None
     for name, fields in (("access_log", ("peak_rps", "status_5xx", "status_408")),
                          ("error_log", ("errors", "critical", "capacity"))):
         log = artifacts.get(name)
@@ -169,6 +196,10 @@ def baseline_metrics(artifacts, sources):
             result[field] = _peak(rows, field)
         if name == "access_log":
             result["requests"] = _peak(rows, "count")
+            total = sum(r["count"] for r in rows)
+            for field in ("status_5xx", "status_408"):
+                result[field + "_share"] = sum(r[field] for r in rows) / total
+            result["mix"] = _normal_mix(rows, 0.99)
             result["dominant_peers"] = sorted({r["top_ip"] for r in rows if _concentrated(r)})
         else:
             result["reqtimeout"] = max(r["header"] + r["body"] for r in rows)
@@ -183,13 +214,21 @@ def baseline_metrics(artifacts, sources):
 
 
 def validate_baseline(metrics):
-    if not isinstance(metrics, dict) or set(metrics) != {*BASELINE_FIELDS, "dominant_peers"}:
+    if not isinstance(metrics, dict) or set(metrics) != {*BASELINE_FIELDS, *BASELINE_SHARES, "dominant_peers", "mix"}:
         raise ValueError("Invalid baseline measurements.")
     for field in BASELINE_FIELDS:
         value = metrics[field]
         types = (int, float) if field == "syn_rate_per_sec" else (int,)
         if value is not None and (type(value) not in types or not 0 <= value < 2**64):
             raise ValueError(f"Invalid baseline value for {field}.")
+    mix = metrics["mix"]
+    shares = [metrics[name] for name in BASELINE_SHARES]
+    if mix is not None:
+        if not isinstance(mix, dict) or set(mix) != {*MIX_FIELDS, "minutes"} or type(mix["minutes"]) is not int:
+            raise ValueError("Invalid baseline traffic mix.")
+        shares += [mix[name] for name in MIX_FIELDS]
+    if any(v is not None and (type(v) not in (int, float) or not 0 <= v <= 1) for v in shares):
+        raise ValueError("Invalid baseline share.")
     peers = metrics["dominant_peers"]
     if not isinstance(peers, list) or any(not isinstance(p, str) or canonical_ip(p) != p for p in peers):
         raise ValueError("Invalid baseline peers.")
@@ -198,6 +237,65 @@ def validate_baseline(metrics):
 
 def _concentrated(row):
     return row["count"] >= 100 and 5 * row["top_count"] >= 3 * row["count"]
+
+
+def _shares(row):
+    """Shares that describe a minute of traffic. None marks a field the log lacks."""
+    n, combined = row["count"], row["combined"]
+    detailed = combined >= 0.9 * n
+    fresh = row["new_network_requests"]
+    return {
+        "top_path": row["top_path_count"] / n,
+        "distinct_paths": row["distinct_paths"] / n,
+        "top_agent": row["top_agent_count"] / combined if detailed else None,
+        "no_referer": row["no_referer"] / combined if detailed else None,
+        "new_networks": fresh / n if fresh is not None else None,
+    }
+
+
+def _normal_mix(rows, level):
+    """Upper end (or median) of each share over ordinary minutes."""
+    shares = [_shares(r) for r in rows if r["start"] and r["count"] >= MIX_NORMAL_REQUESTS]
+    if not shares:
+        return None
+    result: dict[str, Any] = {"minutes": len(shares)}
+    for name in MIX_FIELDS:
+        values = sorted(s[name] for s in shares if s[name] is not None)
+        if len(values) < len(shares):
+            result[name] = None
+        elif level is None:
+            result[name] = median(values)
+        else:
+            result[name] = values[min(len(values) - 1, int(level * len(values)))]
+    return result
+
+
+def _mix_changes(row, normal, own):
+    """Return (changed kinds, kinds that could be assessed).
+
+    normal comes from the baseline. own is this log's median minute. Whether
+    networks are new is judged against own, because every day brings new visitors.
+    """
+    changed: set[str] = set()
+    measured: set[str] = set()
+    shares = _shares(row)
+    checks = [("path", "top_path"), ("path", "distinct_paths"), ("agent", "top_agent"), ("referer", "no_referer")]
+    for kind, name in checks:
+        usual = (normal or own or {}).get(name)
+        if shares[name] is None or usual is None or usual >= 0.9:
+            continue
+        measured.add(kind)
+        margin = 0.2 if normal else 0.3
+        if shares[name] >= usual + min(margin, (1 - usual) / 2):
+            changed.add(kind)
+    fresh = shares["new_networks"]
+    if normal and fresh is not None:
+        usual = own["new_networks"] if own else 0.4 if normal["minutes"] >= MIX_NORMAL_MINUTES else None
+        if usual is not None and usual < 0.9:
+            measured.add("networks")
+            if fresh >= usual + min(0.2, (1 - usual) / 2):
+                changed.add("networks")
+    return changed, measured
 
 
 class _Candidate:
@@ -209,6 +307,8 @@ class _Candidate:
         self.details: dict[str, dict[str, Any]] = {}
         self.within: set[str] = set()
         self.grew = False
+        self.mix: list[str] = []
+        self.usual_mix = False
 
     def add(self, signal, value, field, *, floor=None, unit=None):
         """Score one measurement and keep the highest result for the signal."""
@@ -237,16 +337,49 @@ class _Candidate:
 
     def total(self, extra=0):
         score = min(100, sum(self.points.values()) + extra)
-        if not self.grew and not SYMPTOMS.intersection(self.points):
+        if not self.grew and len(self.mix) < 3 and not SYMPTOMS.intersection(self.points):
             score = min(score, UNCORROBORATED_MAX)
         return score
 
 
-def _scores(access, error, packet, packet_bucket, baseline):
+def _share_is_normal(access, field, baseline):
+    """Errors that merely rise along with traffic say nothing new."""
+    usual = (baseline or {}).get(field + "_share")
+    return bool(usual) and access[field] < 2 * usual * access["count"]
+
+
+def _count_traffic_once(result, access, packet):
+    """Requests, their SYN packets and all their packets are one event, not three."""
+    points = result.points
+    if VOLUME not in points:
+        return
+    rate = (packet or {}).get("syn_rate_per_sec")
+    if rate is None or rate * 60 <= 1.5 * access["count"]:
+        if SYN in points:
+            points[SYN if points[SYN] <= points[VOLUME] else VOLUME] = 0
+        if PACKETS in points:
+            points[PACKETS] = 0
+
+
+def _discount_ordinary_surge(result, measured):
+    """Lower volume points when the visitors look the same as usual."""
+    points = result.points
+    growth = result.details.get(VOLUME, {}).get("growth")
+    if (growth is None or growth >= SURGE_GROWTH or result.mix or len(measured) < 3
+            or CONCENTRATION in points or SYMPTOMS.intersection(points)):
+        return
+    result.usual_mix = True
+    for name in (VOLUME, SYN):
+        if points.get(name):
+            points[name] = round(points[name] * SURGE_FACTOR)
+
+
+def _scores(access, error, packet, packet_bucket, baseline, own):
     # A signal with zero extra points supplies detail for a rule already counted.
     result = _Candidate(baseline)
     points = result.points
     patterns = []
+    measured: set[str] = set()
     if access:
         n = access["count"]
         if access["peak_rps"] >= 100:
@@ -267,8 +400,24 @@ def _scores(access, error, packet, packet_bucket, baseline):
                 result.within.add(CONCENTRATION)  # The usual proxy or gateway.
             else:
                 result.add(CONCENTRATION, access["top_count"], "top_count", floor=60)
-        result.add(FIVE_XX, access["status_5xx"], "status_5xx")
-        result.add(HTTP_TIMEOUT, access["status_408"], "status_408")
+        if access["status_5xx"] >= MIN_ERROR_SHARE * n:
+            if _share_is_normal(access, "status_5xx", baseline):
+                if access["status_5xx"] >= SCALES[FIVE_XX][0]:
+                    result.within.add(FIVE_XX)
+            else:
+                result.add(FIVE_XX, access["status_5xx"], "status_5xx")
+        if _share_is_normal(access, "status_408", baseline):
+            if access["status_408"] >= TIMEOUT_THRESHOLD:
+                result.within.add(HTTP_TIMEOUT)
+        else:
+            result.add(HTTP_TIMEOUT, access["status_408"], "status_408")
+        if n >= MIX_FLOOR:
+            changed, measured = _mix_changes(access, (baseline or {}).get("mix"), own)
+            result.mix = sorted(changed)
+            if len(changed) in MIX_POINTS:
+                points[AUTOMATED] = MIX_POINTS[len(changed)]
+                result.details[AUTOMATED] = {"measurement": "changes", "value": len(changed),
+                                             "baseline": None, "growth": None}
         if HTTP_TIMEOUT in points and 5 * max(access["peers"].values(), default=0) >= 3 * access["status_408"]:
             points[IP_408] = 0
     if error:
@@ -292,6 +441,11 @@ def _scores(access, error, packet, packet_bucket, baseline):
         result.add(SYN, packet.get("syn_rate_per_sec"), "syn_rate_per_sec")
         if packet_bucket:
             result.add(PACKETS, packet["packets"], "packets")
+    if access:
+        if result.mix == ["networks"] and VOLUME in points:
+            points[NEW_SOURCES] = NEW_SOURCES_POINTS
+        _discount_ordinary_surge(result, measured)
+        _count_traffic_once(result, access, packet)
     return result, patterns
 
 
@@ -365,12 +519,17 @@ def correlate(artifacts, sources, top_n, baseline=None):
                 incomplete.append("pcap")
             group = groups.setdefault(("capture", str(i)), {})
         group["pcap"] = bucket["pcap"]
+    own = None
+    if access and timing_eligible(access):
+        own = _normal_mix(access["minutes"], None)
+        if own and own["minutes"] < MIX_NORMAL_MINUTES:
+            own = None
     windows = []
     candidates = []
     peak_timeouts = None
     for (clock, key), group in sorted(groups.items()):
         a, e, packet = group.get("access_log"), group.get("error_log"), group.get("pcap")
-        result, patterns = _scores(a, e, packet, bool(stats.get("buckets")), baseline)
+        result, patterns = _scores(a, e, packet, bool(stats.get("buckets")), baseline, own)
         points = result.points
         timed = clock != "capture"
         start = key if timed else None
@@ -410,6 +569,12 @@ def correlate(artifacts, sources, top_n, baseline=None):
             "syn_unclassified_pct": packet.get("syn_unclassified_pct") if packet else None,
             "possible_slow_http": nevents >= TIMEOUT_THRESHOLD if e else None,
             "matched_peers": matches,
+            "top_path": a["top_path"] if a else None,
+            "top_path_requests": a["top_path_count"] if a else None,
+            "top_agent": a["top_agent"] if a else None,
+            "top_agent_requests": a["top_agent_count"] if a else None,
+            "mix_changes": result.mix if a else None,
+            "usual_mix": result.usual_mix,
             "patterns": patterns,
             "points": points,
             "activity_score": result.total(),
@@ -497,6 +662,7 @@ def correlate(artifacts, sources, top_n, baseline=None):
         "score_limited": score is not None and score < min(100, sum(selected.values())),
         "compared_with_baseline": baseline is not None,
         "within_baseline": within,
+        "usual_mix": chosen.usual_mix,
         "explanations": {name: EXPLANATIONS[name] for name in signals},
     }
     return corr, timeline

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import gzip
 import re
-from collections import Counter, defaultdict
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from typing import Any
 
 MIN_LOG_COVERAGE_PCT = 50
@@ -18,13 +18,20 @@ _APACHE = re.compile(r"(?:[A-Za-z]{3}\s+)?([A-Za-z]{3})\s+(\d{1,2})\s+(\d\d):(\d
 _ISO = re.compile(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)")
 _ZONE = re.compile(r"(?:\s*)(Z|UTC|[+-]\d{2}:?\d{2})$", re.I)
 _FRACTION = re.compile(r"(?<=:\d\d:\d\d)\.\d{1,9}(?=\s|[Zz+-]|$)")
+# Apache escapes quotes and control bytes inside quoted fields with a backslash.
+_QUOTED = r'[^"\\]*(?:\\.[^"\\]*)*'
+# The optional first field is the vhost:port prefix of Debian's vhost_combined format.
 _ACCESS = re.compile(
-    r"^(?P<peer>\S+)\s+\S+\s+\S+\s+\[(?P<stamp>[^\]]*)\]\s+"
-    r'"(?:(?P<method>[^"\s]+)\s+(?P<path>[^"\s]+)(?:\s+[^"\s]+)?|-)"'
-    r"\s+(?P<status>[1-5][0-9]{2})(?=\s|$)"
+    r"^(?:(?P<vhost>[^\s:]+:\d{1,5})\s+)??(?P<peer>\S+)\s+\S+\s+\S+\s+\[(?P<stamp>[^\]]*)\]\s+"
+    rf'"(?P<request>{_QUOTED})"\s+(?P<status>[1-5][0-9]{{2}})(?=\s|$)'
+    rf'(?:\s+\S+\s+"(?P<referer>{_QUOTED})"\s+"(?P<agent>{_QUOTED})")?'
 )
+_REQUEST = re.compile(r"([A-Za-z][A-Za-z_-]*)\s+(\S+)(?:\s+\S+)?")
+MAX_NETWORKS = 70_000  # Every IPv4 /16 fits.
+_OPEN_MINUTES = 10
+_KEPT = 3
 _ERROR = re.compile(
-    r"^(?:\[(?P<stamp>[^\]]*)\]\s+)?\[(?P<module>[\w.-]*):"
+    r"^(?:\[(?P<stamp>[^\]]*)\]\s+)?\[(?:(?P<module>[\w.-]*):)?"
     r"(?P<level>emerg|alert|crit|error|warn|notice|info|debug|trace[1-8])\]\s*"
     r"(?P<message>.*)$",
     re.I,
@@ -39,7 +46,7 @@ _TIMEOUT = re.compile(
 # Apache logs capacity exhaustion once per process. Anchored to the message start
 # so client-supplied text later in a line cannot imitate the event.
 _CAPACITY = re.compile(
-    r"^(?:\[pid [^\]]+\]\s*)?AH\d{5}:\s+"
+    r"^(?:\[pid [^\]]+\]\s*)?(?:AH\d{5}:\s+)?"
     r"(?:server reached Max(?:RequestWorkers|Clients)\b|scoreboard is full\b)",
     re.I,
 )
@@ -114,6 +121,15 @@ def canonical_ip(value: str) -> str | None:
         return None
 
 
+@lru_cache(maxsize=65536)
+def network(ip: str) -> str:
+    """Group a canonical address by IPv4 /16 or IPv6 /32, roughly one provider block."""
+    if ":" in ip:
+        return str(ip_network((ip, 32), strict=False))
+    a, b, _ = ip.split(".", 2)
+    return f"{a}.{b}.0.0/16"
+
+
 def client_ip(value: str | None) -> str | None:
     """Read Apache [client address:port]. Leave ambiguous bare IPv6 intact."""
     if not value:
@@ -156,10 +172,30 @@ def _minute():
         "critical": 0,
         "capacity": 0,
         "matched": Counter(),
+        "paths": Counter(),
+        "agents": Counter(),
+        "combined": 0,
+        "no_referer": 0,
+        "new_networks": 0,
+        "squeezed": 0,
     }
 
 
-def _compact(key, row, access):
+def _squeeze(row):
+    """Shrink finished minutes, or a day of paths and agents would not fit in memory."""
+    row["squeezed"] = len(row["paths"]) - _KEPT if len(row["paths"]) > _KEPT else 0
+    for name in ("paths", "agents"):
+        row[name] = Counter(dict(row[name].most_common(_KEPT)))
+
+
+def _leader(counts):
+    if not counts:
+        return None, 0
+    name = min(counts, key=lambda k: (-counts[k], k))
+    return name[:200], counts[name]
+
+
+def _compact(key, row, access, known):
     # Only retain per-minute aggregates and the peers relevant to timeouts.
     result = {"start": key, "count": row["count"], "peers": dict(sorted(row["peers"].items()))}
     if access:
@@ -172,29 +208,39 @@ def _compact(key, row, access):
             top_ip=hottest,
             top_count=row["ips"][hottest] if hottest else 0,
             matched=dict(sorted(row["matched"].items())),
+            distinct_paths=row["squeezed"] + len(row["paths"]),
+            combined=row["combined"],
+            no_referer=row["no_referer"],
+            new_network_requests=row["new_networks"] if known is not None else None,
         )
+        result["top_path"], result["top_path_count"] = _leader(row["paths"])
+        result["top_agent"], result["top_agent_count"] = _leader(row["agents"])
     else:
         result.update(errors=row["errors"], header=row["header"], body=row["body"],
                       critical=row["critical"], capacity=row["capacity"])
     return result
 
 
-def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[str, Any]:
-    """Parse access or error records once. A missing time never becomes epoch zero."""
+def parse_log(paths, *, access, offset=None, error_log=None, limit=10, known_networks=None) -> dict[str, Any]:
+    """Parse one log, given as one or more rotated files. A missing time never becomes epoch zero."""
+    paths_in = [paths] if not isinstance(paths, (list, tuple)) else list(paths)
     pattern = _ACCESS if access else _ERROR
     peers = {
         r["start"]: r["peers"]
         for r in (error_log or {}).get("minutes", [])
         if r["start"] and r["start"].endswith("Z") and r["peers"]
     }
-    rows = defaultdict(_minute)
-    statuses, levels, methods, paths, ips = (Counter() for _ in range(5))
+    rows: dict[str | None, dict[str, Any]] = {}
+    open_minutes: deque[str] = deque()
+    statuses, levels, methods, paths, ips, vhosts, networks = (Counter() for _ in range(7))
+    malformed = 0
     samples = []
     offsets: Counter[str] = Counter()
     assumed = 0
     total = missed = missing_time = missing_ip = parsed = 0
     reason = "unparsed_access_line" if access else "unparsed_error_line"
-    for total, line in enumerate(_read(path), 1):
+    records = ((name, number, text) for name in paths_in for number, text in enumerate(_read(name), 1))
+    for total, (path, number, line) in enumerate(records, 1):  # noqa: B007
         line = line.strip()
         if not line:
             continue
@@ -202,12 +248,18 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
         if not match:
             missed += 1
             if len(samples) < 20:
-                samples.append({"file": path.name, "line": total, "reason": reason})
+                samples.append({"file": path.name, "line": number, "reason": reason})
             continue
         parsed += 1
         dt = timestamp(match["stamp"], offset)
         key = minute_key(dt) if dt else None
-        row = rows[key]
+        row = rows.get(key)
+        if row is None:
+            row = rows[key] = _minute()
+            if access and key:
+                open_minutes.append(key)
+                if len(open_minutes) > _OPEN_MINUTES:
+                    _squeeze(rows[open_minutes.popleft()])
         row["count"] += 1
         if not dt:
             missing_time += 1
@@ -220,15 +272,31 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
         if access:
             status = match["status"]
             statuses[status] += 1
-            if match["method"]:
-                methods[match["method"]] += 1
-                paths[match["path"]] += 1
+            request = _REQUEST.fullmatch(match["request"])
+            if request:
+                methods[request[1]] += 1
+                # Drop the query so random parameters cannot hide a repeated target.
+                target = request[2].partition("?")[0][:200]
+                paths[target] += 1
+                row["paths"][target] += 1
+            elif match["request"] not in ("", "-"):
+                malformed += 1
+            if match["vhost"]:
+                vhosts[match["vhost"]] += 1
+            if match["agent"] is not None:
+                row["combined"] += 1
+                row["agents"][match["agent"]] += 1
+                row["no_referer"] += match["referer"] in ("-", "")
             if dt:
                 row["seconds"][dt.second] += 1
             peer = canonical_ip(match["peer"])
             if peer:
                 ips[peer] += 1
                 row["ips"][peer] += 1
+                block = network(peer)
+                networks[block] += 1
+                if known_networks is not None and block not in known_networks:
+                    row["new_networks"] += 1
                 if peer in peers.get(key, {}):
                     row["matched"][peer] += 1
             else:
@@ -240,8 +308,9 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
                     row["peers"][peer] += 1
         else:
             level = match["level"].lower()
+            module = (match["module"] or "").lower()
             levels[level] += 1
-            event = _TIMEOUT.match(match["message"]) if match["module"].lower() == "reqtimeout" else None
+            event = _TIMEOUT.match(match["message"]) if module == "reqtimeout" else None
             if event:
                 row[event[2].lower()] += 1
                 peer = client_ip(event["peer"])
@@ -254,10 +323,12 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
                 row["errors"] += 1
             elif level in CRITICAL_LEVELS:
                 row["critical"] += 1
-            if match["module"].lower().startswith(("mpm_", "core")) and _CAPACITY.match(match["message"]):
+            # Apache 2.2 has neither module names nor AH codes.
+            if (not module or module.startswith(("mpm_", "core"))) and _CAPACITY.match(match["message"]):
                 row["capacity"] += 1
     data = {
-        "file": str(path),
+        "file": str(paths_in[0]),
+        "files": [str(name) for name in paths_in],
         "total_lines": total,
         "unparsed_count": missed,
         "unparsed_sample": samples,
@@ -266,7 +337,7 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
         "recorded_offsets": dict(sorted(offsets.items())),
         "assumed_offset": offset_label(offset) if assumed else None,
         "assumed_offset_records": assumed,
-        "minutes": [_compact(key, rows[key], access) for key in sorted(rows, key=lambda k: k or "")],
+        "minutes": [_compact(key, rows[key], access, known_networks) for key in sorted(rows, key=lambda k: k or "")],
     }
     if access:
         data.update(
@@ -277,6 +348,10 @@ def parse_log(path, *, access, offset=None, error_log=None, limit=10) -> dict[st
             error_4xx_count=sum(n for k, n in statuses.items() if k.startswith("4")),
             error_5xx_count=sum(n for k, n in statuses.items() if k.startswith("5")),
             top_ip_share=max(ips.values(), default=0) / parsed if parsed else 0.0,
+            malformed_requests=malformed,
+            top_vhosts=_rank(vhosts, limit),
+            networks=sorted(networks)[:MAX_NETWORKS],
+            top_networks=_rank(networks, limit),
             top_ips=_rank(ips, limit),
             top_paths=_rank(paths, limit),
         )
@@ -339,6 +414,18 @@ def validate_minutes(log, access):
                 or max([0, *row["peers"].values(), *row["matched"].values()]) > top
             ):
                 raise ValueError("Inconsistent access minute.")
+            combined = _count(row["combined"])
+            fresh = row["new_network_requests"]
+            if (
+                combined > n
+                or _count(row["no_referer"]) > combined
+                or _count(row["top_agent_count"]) > combined
+                or _count(row["top_path_count"]) > n
+                or _count(row["distinct_paths"]) > n
+                or (fresh is not None and _count(fresh) > n)
+                or any(row[k] is not None and not isinstance(row[k], str) for k in ("top_path", "top_agent"))
+            ):
+                raise ValueError("Inconsistent traffic mix.")
             peak, seconds = row["peak_rps"], row["active_seconds"]
             if key is None:
                 if peak is not None or seconds is not None:
@@ -373,6 +460,9 @@ def validate_minutes(log, access):
     ):
         raise ValueError("Inconsistent per-minute totals.")
     if access:
+        blocks = log["networks"]
+        if not isinstance(blocks, list) or len(blocks) > MAX_NETWORKS or not all(isinstance(b, str) for b in blocks):
+            raise ValueError("Invalid source networks.")
         highest = log["top_ips"][0][1] if log["top_ips"] else 0
         if _count(highest) > total - missing or log["top_ip_share"] != (highest / total if total else 0.0):
             raise ValueError("Inconsistent top peer fraction.")

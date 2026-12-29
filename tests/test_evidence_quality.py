@@ -31,7 +31,7 @@ def analyze(root, **files):
     ({"access": LINE, "error": ""}, "partial"),
     ({"access": "bad", "error": "[core:error] test"}, "partial"),
     ({"access": ""}, "insufficient_evidence"),
-    ({"access": "example.com:443 " + LINE}, "insufficient_evidence"),
+    ({"access": "example.com:443 " + LINE}, "ok"),
     ({"conf": "Timeout 120"}, "insufficient_evidence"),
     ({"pcap_summary": "{}"}, "insufficient_evidence"),
     ({"pcap_summary": '{"buckets":[{"sockets":{"estab":0}}]}'}, "ok"),

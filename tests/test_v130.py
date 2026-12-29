@@ -19,7 +19,7 @@ SYN = bytes.fromhex(
     "00112233445566778899aabb0800450000280001000040060000"
     "c0a8010a0a000005c350005000000001000000005002200000000000"
 )
-IPV6 = bytes.fromhex("333300000001" "001122334455" "86dd") + bytes.fromhex("60000000000 03aff".replace(" ", "")) + bytes(32)
+UNREADABLE = SYN[:40]  # The TCP flags were not captured.
 
 
 def traffic(rate, seconds=60, peers=200, minute=0, status=200):
@@ -87,7 +87,7 @@ def test_same_traffic_judged_by_its_baseline(tmp_path):
 def test_growth_needs_a_meaningful_volume(tmp_path):
     base = tmp_path / "base"
     run(base, access=traffic(1, seconds=2))
-    assert run(tmp_path / "b", "--baseline", base, access=traffic(4))["correlation"]["dos_score"] == 0
+    assert run(tmp_path / "b", "--baseline", base, access=traffic(3))["correlation"]["dos_score"] == 0
 
 
 def test_known_proxy_is_not_a_concentrated_attacker(tmp_path):
@@ -153,8 +153,8 @@ def imported(root, data):
     return json.loads((root / "s.json").read_text())
 
 
-def test_one_ipv6_packet_does_not_hide_a_syn_flood(tmp_path):
-    stats = imported(tmp_path / "i", capture(6000, [IPV6]))
+def test_one_unreadable_packet_does_not_hide_a_syn_flood(tmp_path):
+    stats = imported(tmp_path / "i", capture(6000, [UNREADABLE]))
     assert stats["pcap"]["syn_unclassified_packets"] == 1
     assert stats["pcap"]["syn_unclassified_pct"] == 0.02
     assert stats["buckets"][0]["pcap"]["syn_rate_per_sec"] == 100
@@ -168,7 +168,7 @@ def test_one_ipv6_packet_does_not_hide_a_syn_flood(tmp_path):
 def test_unreadable_packets_that_could_hide_a_flood(tmp_path, capsys, unreadable, status, undecided):
     flood, quiet = tmp_path / "flood", tmp_path / "quiet"
     run(flood, stats=imported(tmp_path / "i1", capture(6000)))
-    data = run(quiet, stats=imported(tmp_path / "i2", capture(60, [IPV6] * unreadable)))
+    data = run(quiet, stats=imported(tmp_path / "i2", capture(60, [UNREADABLE] * unreadable)))
     assert any("could hide" in w for w in data["data_quality"]["warnings"]) is undecided
     result = diff(flood, quiet, capsys)
     assert result["comparison_status"] == status
@@ -190,8 +190,8 @@ def test_unparsed_tolerance(tmp_path, capsys, bad, extra, status):
     a, b = tmp_path / "a", tmp_path / "b"
     log = traffic(10)
     run(a, access=log)
-    probe = '203.0.113.5 - - [24/Dec/2026:09:00:01 +0700] "\\x16\\x03" 400 1\n'
-    run(b, access="".join(log.splitlines(True)[bad:]) + probe * bad)
+    broken = '203.0.113.5 - - [24/Dec/2026:09:00:01\n'
+    run(b, access="".join(log.splitlines(True)[bad:]) + broken * bad)
     result = diff(a, b, capsys, *extra)
     assert result["comparison_status"] == status
     tolerated = [n for n in result["comparison_notes"] if "tolerance" in n]
@@ -224,9 +224,9 @@ def test_hash_per_input_and_analysis_time(tmp_path):
 def test_evidence_written_during_analysis_is_reported(tmp_path, monkeypatch):
     original = cli.parse_log
 
-    def growing(path, **kwargs):
-        result = original(path, **kwargs)
-        with path.open("a") as stream:
+    def growing(paths, **kwargs):
+        result = original(paths, **kwargs)
+        with paths[0].open("a") as stream:
             stream.write("new\n")
         return result
 

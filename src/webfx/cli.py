@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import re
-import struct
 import sys
 import zlib
 from collections import Counter
@@ -21,6 +20,7 @@ from typing import Any
 
 from . import __author__, __version__
 from . import correlation as rules
+from .capture import inspect_pcap as _inspect_pcap
 from .timeline import (
     MIN_LOG_COVERAGE_PCT,
     parse_log,
@@ -53,12 +53,6 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _pct(part: int, total: int) -> float:
-    """Percentage that never rounds a nonzero share down to zero."""
-    value = 100 * part / total if total else 0.0
-    return max(round(value, 2), 0.01) if part else 0.0
-
-
 class _InputRecord:
     """Hash evidence before parsing, then check that nobody wrote to it meanwhile."""
 
@@ -77,188 +71,6 @@ class _InputRecord:
     def finish(self) -> dict[str, Any]:
         self.data["changed_during_analysis"] = self._state() != self.before
         return self.data
-
-
-# Classic PCAP byte order and timestamp units per second.
-_PCAP_TYPES = {
-    "d4c3b2a1": ("<", 1_000_000), "a1b2c3d4": (">", 1_000_000),
-    "4d3cb2a1": ("<", 1_000_000_000), "a1b23c4d": (">", 1_000_000_000),
-}
-
-
-def _classify_ethernet_ipv4_tcp_syn(packet: bytes, original_length: int | None = None) -> bool | None:
-    """Return True/False when an IPv4 TCP SYN can be classified, else None.
-
-    None is deliberately used for unsupported or truncated headers. Treating an
-    unavailable TCP flag as False would turn incomplete capture data into a
-    measured zero and could create a false signal resolution in ``diff``.
-    """
-    if len(packet) < 14:
-        return None
-
-    eth_type = struct.unpack("!H", packet[12:14])[0]
-    ip_offset = 14
-    # Support common single and stacked VLAN tags. Do not guess when a tag is
-    # truncated or a different, unsupported link-layer protocol is encountered.
-    while eth_type in (0x8100, 0x88A8, 0x9100):
-        if len(packet) < ip_offset + 4:
-            return None
-        eth_type = struct.unpack("!H", packet[ip_offset + 2:ip_offset + 4])[0]
-        ip_offset += 4
-
-    if eth_type == 0x0806:  # ARP is known not to carry TCP.
-        return False
-    if eth_type != 0x0800:  # IPv6 and other link protocols are not parsed here.
-        return None
-    if len(packet) < ip_offset + 20:
-        return None
-
-    version = packet[ip_offset] >> 4
-    ihl = (packet[ip_offset] & 0x0F) * 4
-    if version != 4 or ihl < 20 or ihl > 60 or len(packet) < ip_offset + ihl:
-        return None
-
-    ip_total_length = struct.unpack("!H", packet[ip_offset + 2:ip_offset + 4])[0]
-    if ip_total_length < ihl:
-        return None
-    if original_length is not None and ip_offset + ip_total_length > original_length:
-        return None
-
-    protocol = packet[ip_offset + 9]
-    if protocol != 6:  # A fully observed IPv4 non-TCP packet cannot be a TCP SYN.
-        return False
-
-    fragment_field = struct.unpack("!H", packet[ip_offset + 6:ip_offset + 8])[0]
-    fragment_offset = fragment_field & 0x1FFF
-    if fragment_offset:
-        # Non-initial fragments do not contain the TCP header.
-        return None
-    if ip_total_length < ihl + 20:
-        return None
-
-    tcp_offset = ip_offset + ihl
-    # The flags byte is byte 13 of the TCP header. A shorter snaplen does not
-    # provide enough evidence to decide whether this packet is an initial SYN.
-    if len(packet) < tcp_offset + 14:
-        return None
-    tcp_header_length = (packet[tcp_offset + 12] >> 4) * 4
-    if tcp_header_length < 20 or tcp_header_length > ip_total_length - ihl:
-        return None
-
-    flags = packet[tcp_offset + 13]
-    return bool((flags & 0x02) and not (flags & 0x10))
-
-
-def _parse_pcap_classic(data: bytes, magic_hex: str) -> dict[str, Any]:
-    if len(data) < 24:
-        raise ValueError("Truncated PCAP global header.")
-    endian, units = _PCAP_TYPES[magic_hex]
-    _, major, minor, _, _, snaplen, link = struct.unpack_from(endian + "IHHiIII", data)
-    if (major, minor) != (2, 4) or not snaplen:
-        raise ValueError("Expected classic PCAP 2.4 with a positive snap length.")
-    ethernet = (link & 0xffff) == 1
-
-    offset = 24
-    total_packets = 0
-    total_bytes = 0
-    syn_packets = 0
-    syn_observation_complete = ethernet
-    buckets_map: dict[int, dict[str, Any]] = {}
-    min_ts: float | None = None
-    max_ts: float | None = None
-
-    while offset < len(data):
-        if len(data) - offset < 16:
-            raise ValueError(f"Truncated PCAP record header at byte {offset}.")
-        ts_sec, ts_sub, incl_len, orig_len = struct.unpack(endian + "IIII", data[offset : offset + 16])
-        offset += 16
-        if ts_sub >= units or not 0 < incl_len <= min(snaplen, orig_len):
-            raise ValueError(f"Invalid PCAP record at byte {offset - 16}.")
-        if offset + incl_len > len(data):
-            raise ValueError(f"Truncated PCAP packet at byte {offset}.")
-        pkt = data[offset : offset + incl_len]
-        offset += incl_len
-
-        ts = ts_sec + (ts_sub / units)
-        if min_ts is None or ts < min_ts:
-            min_ts = ts
-        if max_ts is None or ts > max_ts:
-            max_ts = ts
-
-        total_packets += 1
-        total_bytes += orig_len
-
-        syn_state = _classify_ethernet_ipv4_tcp_syn(pkt, orig_len) if ethernet else None
-        if syn_state is None:
-            syn_observation_complete = False
-        elif syn_state:
-            syn_packets += 1
-
-        bucket_sec = int(ts_sec // 60) * 60
-        b = buckets_map.setdefault(
-            bucket_sec,
-            {
-                "start_utc": datetime.fromtimestamp(bucket_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "end_utc": datetime.fromtimestamp(bucket_sec + 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "packets": 0,
-                "bytes": 0,
-                "syn_count": 0,
-                "syn_observation_complete": ethernet,
-                "syn_unclassified_packets": 0,
-            },
-        )
-        b["packets"] += 1
-        b["bytes"] += orig_len
-        if syn_state is None:
-            b["syn_observation_complete"] = False
-            b["syn_unclassified_packets"] += 1
-        elif syn_state:
-            b["syn_count"] += 1
-
-    if not total_packets:
-        raise ValueError("PCAP contains no packet records.")
-    buckets = []
-    for k in sorted(buckets_map.keys()):
-        b = buckets_map[k]
-        # Measured among readable packets, so a lower bound when some were unreadable.
-        readable = b["packets"] - b["syn_unclassified_packets"]
-        syn_rate = round(b["syn_count"] / 60.0, 4) if readable else None
-        buckets.append(
-            {
-                "start_utc": b["start_utc"],
-                "end_utc": b["end_utc"],
-                "pcap": {
-                    "packets": b["packets"],
-                    "bytes": b["bytes"],
-                    "syn_rate_per_sec": syn_rate,
-                    # Packet volume alone cannot identify new TCP connections.
-                    "new_conn_rate_per_sec": None,
-                    "retrans_rate_per_sec": None,
-                    "syn_observation_complete": b["syn_observation_complete"],
-                    "syn_unclassified_packets": b["syn_unclassified_packets"],
-                    "syn_unclassified_pct": _pct(b["syn_unclassified_packets"], b["packets"]),
-                },
-                "sockets": None,
-                "conntrack": None,
-            }
-        )
-
-    duration = max((max_ts - min_ts), 1.0) if (min_ts is not None and max_ts is not None) else 1.0
-    unreadable = sum(b["syn_unclassified_packets"] for b in buckets_map.values())
-    readable_any = total_packets > unreadable
-    overall_syn_rate = round(syn_packets / duration, 4) if readable_any else None
-    return {
-        "snaplen": snaplen,
-        "packets": total_packets,
-        "bytes": total_bytes,
-        "syn_packets": syn_packets if readable_any else None,
-        "syn_rate_per_sec": overall_syn_rate,
-        "syn_observation_complete": bool(ethernet and syn_observation_complete),
-        "syn_unclassified_packets": unreadable,
-        "syn_unclassified_pct": _pct(unreadable, total_packets),
-        "new_conn_rate_per_sec": None,
-        "buckets": buckets,
-    }
 
 
 def _counter(text):
@@ -309,84 +121,6 @@ def _parse_ss_summary(path: Path) -> dict[str, Any]:
         "line_count": len(lines),
         "tcp": tcp_metrics,
     }
-
-
-def _validate_pcapng(data: bytes) -> None:
-    """Check framing and packet extents. PCAPNG remains metadata-only."""
-    offset = packets = 0
-    endian = None
-    interfaces: list[int] = []
-    section_end = None
-    while offset < len(data):
-        if len(data) - offset < 12:
-            raise ValueError("Truncated PCAPNG block header.")
-        if data[offset:offset+4] == b"\x0a\x0d\x0d\x0a":
-            if section_end is not None and section_end != offset:
-                raise ValueError("Invalid PCAPNG section length.")
-            endian = {"4d3c2b1a": "<", "1a2b3c4d": ">"}.get(data[offset+8:offset+12].hex())
-            interfaces.clear()
-        if not endian:
-            raise ValueError("Invalid PCAPNG byte order.")
-        kind, size = struct.unpack_from(endian + "II", data, offset)
-        end = offset + size
-        if size < 12 or size % 4 or end > len(data):
-            raise ValueError("Invalid or truncated PCAPNG block.")
-        if struct.unpack_from(endian + "I", data, end-4)[0] != size:
-            raise ValueError("Mismatched PCAPNG block lengths.")
-        if kind == 0x0a0d0d0a:
-            if size < 28:
-                raise ValueError("Short PCAPNG section.")
-            major, _, length = struct.unpack_from(endian + "HHq", data, offset+12)
-            if major != 1 or length < -1:
-                raise ValueError("Unsupported PCAPNG section.")
-            section_end = None if length == -1 else end + length
-        elif kind == 1:
-            if size < 20:
-                raise ValueError("Short PCAPNG interface block.")
-            interfaces.append(struct.unpack_from(endian + "I", data, offset+12)[0])
-        elif kind in (2, 3, 6):
-            simple = kind == 3
-            fixed = 16 if simple else 32
-            if size < fixed or not interfaces:
-                raise ValueError("Invalid PCAPNG packet block.")
-            if simple:
-                original = struct.unpack_from(endian + "I", data, offset+8)[0]
-                index, captured = 0, min(original, interfaces[0] or original)
-            else:
-                index = struct.unpack_from(endian + ("H" if kind == 2 else "I"), data, offset+8)[0]
-                captured, original = struct.unpack_from(endian + "II", data, offset+20)
-            required = fixed + ((captured + 3) & ~3)
-            if (index >= len(interfaces) or not 0 < captured <= original
-                    or captured > (interfaces[index] or original)
-                    or required > size or (simple and required != size)):
-                raise ValueError("Invalid PCAPNG captured length or interface.")
-            packets += 1
-        offset = end
-    if not packets or section_end not in (None, offset):
-        raise ValueError("Empty or incomplete PCAPNG capture.")
-
-
-def _inspect_pcap(path: Path) -> dict[str, Any]:
-    data = path.read_bytes()
-    magic_hex = data[:4].hex()
-    parsed: dict[str, Any] = {}
-    if magic_hex in _PCAP_TYPES:
-        pcap_type = "pcap-classic"
-        parsed = _parse_pcap_classic(data, magic_hex)
-    elif magic_hex == "0a0d0d0a":
-        _validate_pcapng(data)
-        pcap_type = "pcapng"
-    else:
-        raise ValueError("Invalid or unsupported PCAP magic number.")
-
-    info: dict[str, Any] = {
-        "file": str(path),
-        "size_bytes": len(data),
-        "format": pcap_type,
-        "magic_hex": magic_hex,
-    }
-    info.update(parsed)
-    return info
 
 
 def _check_outputs(inputs: list[Path], outputs: list[Path], force: bool) -> None:
@@ -729,7 +463,7 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
                         raise ValueError(f"Invalid telemetry value for {field}.")
                 if key == "sockets":
                     socket_ok |= any(row.get(f) is not None for f in fields)
-                elif cap.get("format", "pcap-classic") == "pcap-classic":
+                elif cap.get("format", "pcap-classic") in ("pcap-classic", "pcapng"):
                     capture_ok |= (row.get("packets") or 0) > 0 and (
                         "buckets" in stats and bool(stats["buckets"])
                         or row.get("syn_rate_per_sec") is not None
@@ -740,17 +474,21 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
             warnings.append("No usable TCP socket measurements.")
         if capture_ok:
             sources.append("pcap")
-            if cap.get("format", "pcap-classic") == "pcap-classic":
-                packet_rows = [b.get("pcap") or {} for b in buckets
-                               if isinstance(b, dict) and (b.get("pcap") or {}).get("packets")]
-                undecided = sum(rules.syn_undecided(row) for row in packet_rows)
-                if undecided:
-                    warnings.append(
-                        f"PCAP: SYN-rate analysis is incomplete. In {undecided} of {len(packet_rows)} minutes, "
-                        "unreadable packets could hide a SYN rate above the threshold."
-                    )
+            packet_rows = [b.get("pcap") or {} for b in buckets
+                           if isinstance(b, dict) and (b.get("pcap") or {}).get("packets")]
+            undecided = sum(rules.syn_undecided(row) for row in packet_rows)
+            if undecided:
+                warnings.append(
+                    f"PCAP: SYN-rate analysis is incomplete. In {undecided} of {len(packet_rows)} minutes, "
+                    "unreadable packets could hide a SYN rate above the threshold."
+                )
+            if cap.get("truncated_tail_bytes"):
+                warnings.append(f"PCAP: the capture ends mid-packet. The last {cap['truncated_tail_bytes']} bytes "
+                                "were not used, so the final minute may be understated.")
+            if cap.get("untimed_packets"):
+                warnings.append(f"PCAP: {cap['untimed_packets']} packets have no timestamp and were left out.")
         elif stats.get("pcap") is not None:
-            warnings.append("No usable classic PCAP packet telemetry.")
+            warnings.append("No usable PCAP packet telemetry.")
         if not socket_ok and not capture_ok:
             warnings.append("Network summary has no usable observations.")
 
@@ -779,6 +517,10 @@ def _legacy_score(eligible, quality):
 
 def _display(value: Any) -> str:
     return "N/A" if value is None else str(value)
+
+
+def _cell(value):
+    return str(value).replace("`", "%60").replace("|", "%7C")
 
 
 def _provenance_markdown(summary):
@@ -854,6 +596,13 @@ def _timeline_markdown(timeline, corr, limit):
             if w["top_ip"]:
                 details.append(f"top peer `{w['top_ip']}` ({w['top_ip_requests']}/{w['requests']})")
             lines.append(f"- {w['clock']} {_display(w['start'])} — {', '.join(details)}")
+            if w["mix_changes"]:
+                lines.append("  - Traffic make-up: " + "; ".join(rules.MIX_LABELS[k] for k in w["mix_changes"]) + ".")
+                lines.append(f"  - Top path `{_cell(w['top_path'])}` ({w['top_path_requests']}/{w['requests']}), "
+                             f"top agent `{_cell(w['top_agent'])}` ({w['top_agent_requests']}/{w['requests']})")
+            elif w["usual_mix"]:
+                lines.append("  - Paths, user agents and referers match the baseline, which fits a legitimate surge. "
+                             "An attacker who copies normal traffic looks the same.")
     else:
         lines.append("No flagged windows in the available observations.")
     lines.extend(["", "### Timeout peers", "",
@@ -953,7 +702,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     report_path = out_dir / "report.md"
 
     inputs = [
-        Path(name) for name in (args.access, args.error, args.conf, args.pcap_summary) if name
+        Path(name) for name in (*(args.access or ()), *(args.error or ()), args.conf, args.pcap_summary) if name
     ]
     _check_outputs(inputs + ([baseline_path] if baseline_path else []), [summary_path, report_path], args.force)
 
@@ -971,14 +720,21 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     summary["log_timezone"] = args.log_timezone
     # Read error peers first to retain same-minute access counts for these peers.
     artifacts = summary["artifacts"]
-    for name, value in (("error_log", args.error), ("access_log", args.access)):
-        if value:
-            p = Path(value)
-            if not p.is_file():
-                raise ValueError(f"{name} file not found: {p}")
-            records.append(_InputRecord(name, p))
-            artifacts[name] = parse_log(p, access=name == "access_log", offset=offset,
-                                        error_log=artifacts.get("error_log"), limit=max(10, top_n))
+    baseline, known_networks = _baseline_record(baseline_path) if baseline_path else (None, None)
+    for name, values in (("error_log", args.error), ("access_log", args.access)):
+        if values:
+            paths = [Path(value) for value in values]
+            digests = set()
+            for p in paths:
+                if not p.is_file():
+                    raise ValueError(f"{name} file not found: {p}")
+                records.append(_InputRecord(name, p))
+                digests.add(records[-1].data["sha256"])
+            if len(digests) < len(paths):
+                raise ValueError(f"The same {name} content was supplied twice. Its records would be counted twice.")
+            artifacts[name] = parse_log(paths, access=name == "access_log", offset=offset,
+                                        error_log=artifacts.get("error_log"), limit=max(10, top_n),
+                                        known_networks=known_networks)
 
     if args.conf:
         p = Path(args.conf)
@@ -999,7 +755,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         )
 
     summary["inputs"] = [record.finish() for record in records]
-    baseline = _baseline_record(baseline_path) if baseline_path else None
     summary["baseline"] = baseline
     quality = _assess_evidence(summary["artifacts"])
     summary["data_quality"] = quality
@@ -1023,7 +778,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     access_info = summary["artifacts"].get("access_log", {})
     error_info = summary["artifacts"].get("error_log", {})
     pcap_sum = summary["artifacts"].get("pcap_summary", {})
-    pcap_fmt = (pcap_sum.get("pcap") or {}).get("format")
 
     report_lines = [
         f"# webfx Triage Summary (v{__version__})",
@@ -1060,16 +814,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 + (" The SYN rate counts readable packets only, so it is a minimum."
                    if capture.get("syn_unclassified_packets") else "")
             )
-    if pcap_fmt == "pcapng":
-        report_lines.append("- Warning: PCAP format is `pcapng`. Packet rate telemetry was skipped in triage.")
     report_lines.extend(_provenance_markdown(summary))
     report_lines.extend(_timeline_markdown(timeline, correlation, top_n))
     report_lines.extend(_render_top_offenders_markdown(top_offenders, top_n=top_n))
     out_dir.mkdir(parents=True, exist_ok=True)
-    _write_output(summary_path, json.dumps(summary, indent=2) + "\n", args.force)
+    summary_text = json.dumps(summary, indent=2) + "\n"
+    _write_output(summary_path, summary_text, args.force)
     _write_output(report_path, "\n".join(report_lines) + "\n", args.force)
 
     print(f"Analysis complete -> {summary_path} [{correlation['verdict']}, score={score_text}, evidence={status}]")
+    print(f"summary.json SHA-256: {hashlib.sha256(summary_text.encode('utf-8')).hexdigest()}")
     return 0
 
 
@@ -1168,6 +922,7 @@ class _Run:
     unparsed_lines: dict[str, int] = dc_field(default_factory=dict)
     eligible: dict[str, Any] = dc_field(default_factory=dict)
     sources: list[str] = dc_field(default_factory=list)
+    baseline_sha256: str | None = None
 
 
 def _diff_run(data: dict[str, Any]) -> _Run:
@@ -1257,16 +1012,17 @@ def _diff_run(data: dict[str, Any]) -> _Run:
     return _Run(metrics, observable, fields, set(corr["signals"]), incomplete, timeline,
                 missing_ips, _partial_network_rules(artifacts, quality["usable_sources"]),
                 _unparsed_pct(quality), {k: v["unparsed_lines"] for k, v in quality["logs"].items()},
-                eligible, quality["usable_sources"])
+                eligible, quality["usable_sources"], (data.get("baseline") or {}).get("summary_sha256"))
 
 
-def _baseline_record(path: Path) -> dict[str, Any]:
+def _baseline_record(path: Path) -> tuple[dict[str, Any], frozenset[str] | None]:
     """Read the normal activity levels from an earlier run."""
     digest = _sha256_file(path)
     run = _load_run(path)
     if run.metrics["policy"] != rules.POLICY:
         raise ValueError(f"Re-analyze the --baseline evidence with v{__version__}.")
     metrics = rules.baseline_metrics(run.eligible, run.sources)
+    networks = run.eligible.get("access_log", {}).get("networks", ())
     if all(metrics[name] is None for name in rules.BASELINE_FIELDS):
         raise ValueError("The --baseline run has no usable timed activity to compare with.")
     notes = []
@@ -1279,7 +1035,7 @@ def _baseline_record(path: Path) -> dict[str, Any]:
         if pct > MAX_UNPARSED_PCT:
             notes.append(f"{pct:.1f}% of {name} was not parsed, so normal levels may be understated.")
     return {"run": str(path.parent), "summary_sha256": digest, "dos_score": run.metrics["dos_score"],
-            "notes": notes, "metrics": metrics}
+            "notes": notes, "metrics": metrics}, frozenset(networks) or None
 
 
 def _unique_fields(pairs):
@@ -1383,6 +1139,12 @@ def cmd_diff(args: argparse.Namespace) -> int:
     if same_basis and left.eligible and a["policy"] == rules.POLICY:
         normal = rules.baseline_metrics(left.eligible, left.sources)
         if any(normal[name] is not None for name in rules.BASELINE_FIELDS):
+            digest = _sha256_file(sum_a_path)
+            if right.baseline_sha256 != digest and "access_log" in right.eligible:
+                # New networks were counted against another run, or not at all.
+                log = right.eligible["access_log"]
+                minutes = [{**row, "new_network_requests": None} for row in log["minutes"]]
+                right.eligible["access_log"] = {**log, "minutes": minutes}
             against, _ = rules.correlate(right.eligible, right.sources, 1, normal)
             against = {k: against[k] for k in ("dos_score", "verdict", "signals", "within_baseline",
                                                 "score_basis", "score_points", "score_details")}
@@ -1409,6 +1171,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
         "maintainer": __author__,
         "run_a": str(run_a),
         "run_b": str(run_b),
+        "run_a_summary_sha256": _sha256_file(sum_a_path),
+        "run_b_summary_sha256": _sha256_file(sum_b_path),
         "baseline": a,
         "incident": b,
         "incident_against_baseline": against,
@@ -1440,20 +1204,20 @@ def build_parser() -> argparse.ArgumentParser:
     epilog_text = f"""command options & workflow:
   import-stats
     --ss PATH               Path to a single ss -s snapshot
-    --pcap PATH             Classic PCAP or metadata-only PCAPNG
+    --pcap PATH             Capture in PCAP or PCAPNG format, optionally gzipped
     --out PATH              Output path for stats.json (required)
     --force                 Replace existing output file (never an input)
 
   analyze
-    --access PATH           Path to Apache access.log
-    --error PATH            Path to Apache error.log
+    --access PATH           Apache access log. Repeat for rotated files
+    --error PATH            Apache error log. Repeat for rotated files
     --conf PATH             Path to Apache apache2.conf
     --pcap-summary PATH     Path to stats.json produced by import-stats
     --out DIR               Write summary.json and report.md here (required)
     --force                 Replace summary.json / report.md (never inputs)
     --log-timezone OFFSET   Offset for unzoned log dates (e.g. +07:00, UTC)
     --top-n N               Positive ranking and visible window limit (default: 5)
-    --baseline DIR          Earlier run of normal traffic to score against
+    --baseline DIR          Earlier run of normal traffic to score against (recommended)
 
   diff
     --run-a DIR             Baseline run directory containing summary.json (required)
@@ -1461,10 +1225,13 @@ def build_parser() -> argparse.ArgumentParser:
     --format {{json,md}}      Output format for diff (default: json)
     --max-unparsed PCT      Unparsed log share to tolerate, 0 to 50 (default: 2)
 
+A low score does not rule out an attack. Always review the logs.
+
 examples:
-  webfx import-stats --ss evidence_baseline/socket_statistics.txt --pcap evidence_baseline/baseline.pcap --out evidence_baseline/stats.json
-  webfx analyze --access evidence_baseline/access.log --error evidence_baseline/error.log --conf evidence_baseline/apache2.conf --pcap-summary evidence_baseline/stats.json --out runs/baseline
-  webfx diff --run-a runs/baseline --run-b runs/incident
+  webfx analyze --access normal/access.log --error normal/error.log --log-timezone +07:00 --out runs/baseline
+  webfx import-stats --ss incident/ss.txt --pcap incident/capture.pcap --out incident/stats.json
+  webfx analyze --access incident/access.log.1 --access incident/access.log --error incident/error.log --pcap-summary incident/stats.json --log-timezone +07:00 --baseline runs/baseline --out runs/incident
+  webfx diff --run-a runs/baseline --run-b runs/incident --format md
 
 Maintained by {__author__} (v{__version__})
 """
@@ -1487,10 +1254,10 @@ Maintained by {__author__} (v{__version__})
     p_import = subparsers.add_parser(
         "import-stats",
         help="Merge ss -s and/or capture telemetry into stats.json",
-        description="Provide at least one ss -s snapshot or capture. PCAPNG is metadata only.",
+        description="Provide at least one ss -s snapshot or capture in PCAP or PCAPNG format.",
     )
     p_import.add_argument("--ss", help="Path to ss -s output file")
-    p_import.add_argument("--pcap", help="Path to captured .pcap / .pcapng file")
+    p_import.add_argument("--pcap", help="Path to a .pcap or .pcapng capture, optionally gzipped")
     p_import.add_argument("--out", required=True, help="Output path for stats.json")
     p_import.add_argument("--force", action="store_true", help="Replace existing output file (never an input)")
     p_import.set_defaults(func=cmd_import_stats)
@@ -1501,8 +1268,10 @@ Maintained by {__author__} (v{__version__})
         description="Check HTTP bursts, HTTP 408 and AH01382 timeouts, TCP and PCAP evidence. "
                     "Writes summary.json and report.md. Use a known offset to align unzoned times.",
     )
-    p_analyze.add_argument("--access", help="Path to Apache access.log")
-    p_analyze.add_argument("--error", help="Path to Apache error.log")
+    p_analyze.add_argument("--access", action="append", metavar="FILE",
+                           help="Apache access log. Repeat for rotated files of the same log")
+    p_analyze.add_argument("--error", action="append", metavar="FILE",
+                           help="Apache error log. Repeat for rotated files of the same log")
     p_analyze.add_argument("--conf", help="Path to Apache apache2.conf")
     p_analyze.add_argument("--pcap-summary", help="Path to stats.json produced by import-stats")
     p_analyze.add_argument("--out", required=True, help="Output directory for analysis artifacts")

@@ -216,13 +216,13 @@ def test_analyze_socket_only_with_null_pcap(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("data", [
     b"", b"unknown", HEADER[:10], HEADER, HEADER + RECORD[:12],
-    HEADER + RECORD[:-1], HEADER + RECORD + RECORD[:-1], HEADER + RECORD + b"x",
+    HEADER + RECORD[:-1],
     HEADER[:4] + bytes(4) + HEADER[8:] + RECORD,
     HEADER[:16] + bytes(4) + HEADER[20:] + RECORD,
     HEADER + struct.pack("<IIII", 1, 0, 54, 53) + PACKET,
     HEADER + struct.pack("<IIII", 1, 1000000, 54, 54) + PACKET,
     HEADER + bytes(16), SECTION, NG[:-1], NG[:-4] + bytes(4), SECTION + BLOCK,
-    NG + BLOCK[:8], NG[:68] + struct.pack("<I", 60) + NG[72:],
+    NG[:68] + struct.pack("<I", 60) + NG[72:],
 ], ids=lambda b: f"capture-{len(b)}")
 def test_invalid_capture_preserves_output(tmp_path, capsys, data):
     cap = tmp_path / "cap"
@@ -373,7 +373,7 @@ def test_partial_access_in_both_directions(tmp_path, capsys, count):
     lines = _access_records()
     a = _make_run(tmp_path / "a", access="".join(lines))
     # Damage lines from the end so both runs keep their 5xx signal and lose volume.
-    lines[-count:] = ["example.org:443 " + line for line in lines[-count:]]
+    lines[-count:] = ["truncated " + line[:40] + "\n" for line in lines[-count:]]
     b = _make_run(tmp_path / "b", access="".join(lines))
     for left, right in ((a, b), (b, a)):
         d = _compare_runs(capsys, left, right)

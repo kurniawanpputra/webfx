@@ -7,17 +7,21 @@ from pathlib import Path
 
 import pytest
 
+from webfx.capture import parse_capture
 from webfx.cli import (
     _assess_evidence,
     _observable_signals,
-    _parse_pcap_classic,
     _partial_network_rules,
     _Run,
     cmd_diff,
 )
 
 
-MAGIC = "d4c3b2a1"  # classic PCAP, little-endian, microsecond timestamps
+MAGIC = None
+
+
+def _parse_pcap_classic(data, _magic):
+    return parse_capture(data)
 
 
 def _ethernet_ipv4_tcp(flags=0x02):
@@ -52,8 +56,6 @@ def _ethernet_arp():
 
 def _ethernet_ipv6():
     ethernet = bytes.fromhex("00112233445566778899aabb86dd")
-    # A valid-looking IPv6 header followed by a TCP header. WebFX does not
-    # currently parse IPv6 TCP flags, so the SYN measurement must be unknown.
     ipv6 = struct.pack(
         "!IHBB16s16s", (6 << 28), 20, 6, 64,
         bytes.fromhex("20010db8000000000000000000000001"),
@@ -135,12 +137,11 @@ def test_unreadable_minute_is_null_without_erasing_complete_minute():
     assert result["syn_packets"] == 1
 
 
-def test_unsupported_ipv6_packet_makes_ipv4_only_syn_metric_unknown():
+def test_ipv6_syn_is_classified():
     packet = _ethernet_ipv6()
     result = _parse_pcap_classic(_capture([(120, packet, len(packet))]), MAGIC)
-    assert result["syn_packets"] is None
-    assert result["syn_rate_per_sec"] is None
-    assert result["syn_observation_complete"] is False
+    assert result["syn_packets"] == 1
+    assert result["syn_observation_complete"] is True
 
 
 def test_non_tcp_ipv4_and_arp_are_observed_zero_not_unknown():
@@ -156,7 +157,7 @@ def test_non_tcp_ipv4_and_arp_are_observed_zero_not_unknown():
 
 def test_non_ethernet_link_type_does_not_claim_zero_syns():
     raw_ipv4 = bytes.fromhex("450000280001400040060000c000020ac6336405") + bytes(20)
-    result = _parse_pcap_classic(_capture([(120, raw_ipv4, len(raw_ipv4))], link_type=101), MAGIC)
+    result = _parse_pcap_classic(_capture([(120, raw_ipv4, len(raw_ipv4))], link_type=105), MAGIC)
     assert result["syn_packets"] is None
     assert result["syn_rate_per_sec"] is None
     assert result["new_conn_rate_per_sec"] is None

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.1
+
+Scoring is unchanged, and v1.4.0 results can be used with `diff` and `--baseline` as they are.
+
+- **Reading notes.** The report, `summary.json` and `diff` point out when a surge with a failing server could be legitimate traffic, that a strong score does not show intent, and when timeout counts fell just under the cutoff.
+- **Sample evidence** in `examples/`, with commands and the expected result.
+- **Fixes.** Damaged input records in `stats.json` give an error message instead of a traceback. Control characters in log text are replaced in the report. Closing the output early, for example with `head`, and Ctrl+C no longer print misleading errors.
+- **Tests** are grouped by topic and run on GitHub for each push.
+
 ## 1.4.0
 
 - **Traffic make-up.** WebFX compares paths, user agents, referers and source networks with normal traffic. Two or more changes at once raise `automated_traffic_pattern`. A surge that looks like the usual visitors earns fewer points.

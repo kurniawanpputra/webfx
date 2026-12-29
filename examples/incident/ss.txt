@@ -1,0 +1,2 @@
+Total: 512
+TCP:   498 (estab 341, closed 122, orphaned 3, timewait 118)

@@ -61,7 +61,7 @@ An observation stays at 69 or lower unless it grew over a baseline, shows three 
 
 When time coverage fails, a separate count of at least 20 untimed generic error entries can contribute 10 points. Untimed critical and capacity entries are also kept. That count cannot be joined to another observation. Untimed-only errors are labeled separately. An access or timeout log with insufficient timing and no other usable observation cannot establish a baseline.
 
-The standard verdict bands are **0–39** low / baseline signal, **40–69** moderate DoS signal and **70–100** strong DoS signal. These are provisional triage thresholds. A score of 80 does not mean an 80% probability of attack. Validate each finding against the server's normal workload, collection period and operational context.
+The standard verdict bands are **0–39** low / baseline signal, **40–69** moderate DoS signal and **70–100** strong DoS signal. These are provisional triage thresholds. A score of 80 does not mean an 80% probability of attack, and a strong score does not show intent. Real visitors who overload a server produce volume and 5xx errors too. Validate each finding against the server's normal workload, collection period and operational context.
 
 ## JSON fields for analysts
 
@@ -76,6 +76,7 @@ The standard verdict bands are **0–39** low / baseline signal, **40–69** mod
 | `pcap_summary.buckets[].pcap.new_conn_rate_per_sec` | `null`; packet counts alone do not identify new TCP connections |
 | `correlation.score_basis`, `score_points`, `score_details`, `explanations` | Which observation determined the score, the measured values, the baseline values and why |
 | `correlation.score_limited`, `within_baseline` | Whether the 69-point limit applied, and signals that are normal for the baseline |
+| `reading_notes` | Cautions about this result, such as a surge that may be legitimate |
 | `inputs`, `analyzed_at_utc` | SHA-256, size and role of each input, and when the analysis ran |
 | `timeline.windows[].mix_changes`, `top_path`, `top_agent` | What changed in the traffic, and its main path and user agent |
 | `baseline` | The run used, the SHA-256 of its summary, its peak measurements and any warnings |
@@ -101,7 +102,7 @@ HTTP 408 alone can flag a timeout spike. Only a qualifying `AH01382` cluster mar
 
 ## Comparisons and compatibility
 
-- Supported v1.1.2 summaries can be read with their legacy aggregate scoring policy. v1.4.0 summaries use `minute-v3`. v1.2.x and v1.3.0 summaries must be regenerated from the original evidence. Different scoring policies are not score-comparable.
+- Supported v1.1.2 summaries can be read with their legacy aggregate scoring policy. v1.4.x summaries use `minute-v3` and can be compared with each other. v1.2.x and v1.3.0 summaries must be regenerated from the original evidence. Different scoring policies are not score-comparable.
 - `deltas.dos_score` compares both runs without a baseline, even if either was analyzed with one. `incident_against_baseline` holds the score of run B measured against run A. New networks are only counted if run B was analyzed with `--baseline` pointing to run A.
 - Unparsed lines up to `--max-unparsed` (default 2% per log) are left out and reported in `comparison_notes`. Check them if they are numerous: 20 lines can be enough to trigger some signals.
 - `comparable` means the runs share the required evidence and scoring basis. `partial` reports independent changes only. `not_comparable` means no shared activity can be assessed. Review `comparison_notes` and `unassessable_signals` before interpreting `new_signals` or `resolved_signals`.

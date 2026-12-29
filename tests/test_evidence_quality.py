@@ -1,12 +1,18 @@
+import hashlib
 import json
 import sys
 from pathlib import Path
+
 import pytest
+
 # Prefer the source in this checkout over an older installed WebFX.
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if (_SRC / "webfx" / "cli.py").is_file() and str(_SRC) not in sys.path[:1]:
     sys.path.insert(0, str(_SRC))
 
+from helpers import analyze_text, capture, entry, imported, line, traffic
+
+from webfx import cli
 from webfx.cli import main
 
 LINE = '192.0.2.1 - - [24/Dec/2026:09:00:00 +0700] "GET / HTTP/1.1" 200 12\n'
@@ -141,3 +147,73 @@ def test_missing_peer_does_not_resolve_concentration(tmp_path, capsys):
     assert data["unassessable_signals"] == ["concentrated_source_ip"]
     assert data["deltas"]["dos_score"] is None
     assert data["temporal_deltas"]["peak_rps"] == 0
+
+
+def test_hash_per_input_and_analysis_time(tmp_path):
+    stats = imported(tmp_path / "i", capture(1))
+    data = analyze_text(tmp_path / "r", access=traffic(1), error=entry("x"), stats=stats)
+    assert [i["role"] for i in data["inputs"]] == ["error_log", "access_log", "pcap_summary"]
+    report = (tmp_path / "r" / "report.md").read_text()
+    for item in data["inputs"] + stats["inputs"]:
+        raw = Path(item["file"]).read_bytes()
+        assert item["sha256"] == hashlib.sha256(raw).hexdigest() and item["size_bytes"] == len(raw)
+        assert item["sha256"] in report
+    assert data["analyzed_at_utc"] in report and data["analyzed_at_utc"].endswith("Z")
+    assert stats["imported_at_utc"].endswith("Z")
+
+
+def test_evidence_written_during_analysis_is_reported(tmp_path, monkeypatch):
+    original = cli.parse_log
+
+    def growing(paths, **kwargs):
+        result = original(paths, **kwargs)
+        with paths[0].open("a") as stream:
+            stream.write("new\n")
+        return result
+
+    monkeypatch.setattr(cli, "parse_log", growing)
+    assert analyze_text(tmp_path, access=traffic(1))["inputs"][0]["changed_during_analysis"] is True
+    assert "changed while it was read" in (tmp_path / "report.md").read_text()
+
+
+@pytest.mark.parametrize("zone,warn", [("UTC", True), ("+07:00", False), ("+0700", False)])
+def test_timezone_disagreement(tmp_path, zone, warn):
+    data = analyze_text(tmp_path, "--log-timezone", zone, access=traffic(1), error=entry("x"))
+    assert any("Timezones disagree" in w for w in data["data_quality"]["warnings"]) is warn
+    assert data["data_quality"]["evidence_status"] == ("partial" if warn else "ok")
+
+
+def test_missing_timezone_suggests_the_recorded_one(tmp_path):
+    data = analyze_text(tmp_path, access=traffic(1), error=entry("x"))
+    assert any("The other log records +07:00" in w for w in data["timeline"]["warnings"])
+
+
+def test_unzoned_logs_and_explicit_zones_raise_no_conflict(tmp_path):
+    zoned = entry("x", stamp="2026-12-24T02:00:01Z")
+    data = analyze_text(tmp_path, "--log-timezone=UTC", access=traffic(1), error=zoned)
+    assert data["data_quality"]["warnings"] == []
+
+
+@pytest.mark.parametrize("version,code", [("1.4.0", 0), ("1.3.0", 1), ("1.5.0", 1)])
+def test_only_releases_with_the_same_scoring_are_accepted(tmp_path, version, code):
+    a, b = tmp_path / "a", tmp_path / "b"
+    analyze_text(a, access=traffic(5))
+    data = analyze_text(b, "--baseline", a, access=traffic(100))
+    for root, summary in ((b, data), (a, json.loads((a / "summary.json").read_text()))):
+        summary["version"] = version
+        del summary["reading_notes"]
+        (root / "summary.json").write_text(json.dumps(summary))
+    assert main(["diff", "--run-a", str(a), "--run-b", str(b)]) == code
+    analyze_text(tmp_path / "c", "--baseline", a, access=traffic(100), expected=code)
+
+
+@pytest.mark.parametrize("inputs", [5, True, "x", {"a": 1}])
+def test_damaged_input_records_are_a_clean_error(tmp_path, inputs):
+    analyze_text(tmp_path, stats={"buckets": [{"sockets": {"estab": 1}}], "inputs": inputs}, expected=1)
+
+
+def test_control_characters_cannot_hide_in_the_report(tmp_path):
+    analyze_text(tmp_path, access=line(1, path="/a\x1b[2Jb\u202ec|`"))
+    report = (tmp_path / "report.md").read_text()
+    assert "\x1b" not in report and "\u202e" not in report
+    assert "/a\ufffd[2Jb\ufffdc%7C%60" in report

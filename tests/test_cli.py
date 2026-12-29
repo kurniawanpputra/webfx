@@ -1,10 +1,13 @@
-from pathlib import Path
 import json
-import sys
 import os
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
-import struct
+
 # Prefer the source in this checkout over an older installed WebFX.
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if (_SRC / "webfx" / "cli.py").is_file() and str(_SRC) not in sys.path[:1]:
@@ -12,7 +15,6 @@ if (_SRC / "webfx" / "cli.py").is_file() and str(_SRC) not in sys.path[:1]:
 
 from webfx import __version__
 from webfx.cli import main
-
 
 PACKET = bytes.fromhex(
     "00112233445566778899aabb0800450000280001000040060000"
@@ -649,3 +651,40 @@ def test_help_and_version(capsys):
         with pytest.raises(SystemExit) as exit_code:
             main(args)
         assert exit_code.value.code == 0 and expected in capsys.readouterr().out
+
+
+def _shell(command, cwd):
+    env = {**os.environ, "PYTHONPATH": str(_SRC)}
+    return subprocess.run(["bash", "-c", command], cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def test_output_closed_early_is_not_an_error(tmp_path):
+    root = _make_run(tmp_path / "a", access=_BUSY)
+    result = _shell(f"set -o pipefail; '{sys.executable}' -m webfx.cli diff --run-a {root} --run-b {root} | true", tmp_path)
+    assert result.returncode == 0 and result.stderr == ""
+
+
+def test_interrupt_is_reported_without_a_traceback(tmp_path, capsys, monkeypatch):
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("webfx.cli.parse_log", stop)
+    (tmp_path / "log").write_text(_BUSY)
+    assert main(["analyze", "--access", str(tmp_path / "log"), "--out", str(tmp_path / "out")]) == 130
+    assert capsys.readouterr().err == "Interrupted.\n"
+    assert not (tmp_path / "out").exists()
+
+
+def test_sample_evidence_gives_the_documented_result(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "examples"
+    shutil.copytree(source, tmp_path / "examples")
+    text = (source / "README.md").read_text(encoding="utf-8")
+    commands = text.split("```bash\n")[1].split("```")[0].replace("webfx ", f"'{sys.executable}' -m webfx.cli ")
+    result = _shell("set -e\n" + commands, tmp_path)
+    assert result.returncode == 0, result.stderr
+    incident = json.loads((tmp_path / "runs" / "incident" / "summary.json").read_text())
+    corr = incident["correlation"]
+    assert f"score: {corr['dos_score']}/100" in text and corr["verdict"] == "strong dos signal"
+    assert incident["data_quality"]["evidence_status"] == "ok"
+    busiest = max(incident["timeline"]["windows"], key=lambda w: w["activity_score"])
+    assert busiest["top_path"] == "/search" and len(busiest["mix_changes"]) == 4

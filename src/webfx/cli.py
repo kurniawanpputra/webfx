@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import zlib
@@ -47,6 +48,8 @@ def _sha256_file(path: Path) -> str:
 
 # Share of unparsed log lines that diff accepts by default, in percent.
 MAX_UNPARSED_PCT = 2.0
+# Releases that share this version's scoring policy and summary layout.
+COMPATIBLE_VERSIONS = ("1.4.0", __version__)
 
 
 def _utc_now() -> str:
@@ -350,8 +353,7 @@ def _render_top_offenders_markdown(offenders: dict[str, list[dict[str, Any]]], t
         lines.append(f"| {col} | Count |")
         lines.append("| --- | ---: |")
         for row in rows:
-            cell = str(row[key]).replace("`", "%60").replace("|", "%7C")
-            lines.append(f"| `{cell}` | {row['count']} |")
+            lines.append(f"| `{_cell(row[key])}` | {row['count']} |")
 
     _table("Source IPs", "IP", "ip", offenders.get("top_source_ips", []))
     _table("Paths", "Path", "path", offenders.get("top_paths", []))
@@ -427,6 +429,8 @@ def _assess_evidence(artifacts: dict[str, Any]) -> dict[str, Any]:
         buckets = stats.get("buckets", [])
         if not isinstance(buckets, list):
             raise ValueError("Expected a list of telemetry buckets.")
+        if not isinstance(stats.get("inputs") or [], list):
+            raise ValueError("Expected a list of input records.")
         # A missing or null source was not supplied. Reject other non-object values.
         ss = stats.get("socket_statistics")
         cap = stats.get("pcap")
@@ -520,7 +524,28 @@ def _display(value: Any) -> str:
 
 
 def _cell(value):
-    return str(value).replace("`", "%60").replace("|", "%7C")
+    """Keep evidence text from breaking the table or hiding control characters."""
+    text = str(value).replace("`", "%60").replace("|", "%7C")
+    return "".join(c if c.isprintable() else "\N{REPLACEMENT CHARACTER}" for c in text)
+
+
+def _reading_notes(corr, timeline=None):
+    """Plain-language cautions about what the score cannot settle."""
+    notes = []
+    points = corr["score_points"]
+    if rules.VOLUME in points and (points.get(rules.FIVE_XX) or points.get(rules.CAPACITY)):
+        notes.append("Heavy traffic coincided with server failures. This could be an attack, or legitimate "
+                     "visitors overloading the server. The logs alone cannot settle which.")
+    if (corr["dos_score"] or 0) >= 70:
+        notes.append("Strong means that the evidence is serious. It does not show that the activity was malicious.")
+    if timeline and not {rules.HTTP_TIMEOUT, rules.REQ_TIMEOUT}.intersection(corr["signals"]):
+        cutoff = rules.TIMEOUT_THRESHOLD
+        for field, label in (("http_408", "HTTP 408 responses"), ("ah01382", "AH01382 timeouts")):
+            peak = max((w[field] or 0 for w in timeline["windows"]), default=0)
+            if cutoff / 2 <= peak < cutoff:
+                notes.append(f"One minute had {peak} {label}, just under the cutoff of {cutoff}, so they earned no "
+                             "points. A small slow HTTP attack can look like this.")
+    return notes
 
 
 def _provenance_markdown(summary):
@@ -532,8 +557,8 @@ def _provenance_markdown(summary):
         for row in (stats.get("inputs") or []) if isinstance(row, dict)
     ]
     for row in rows:
-        name = str(row.get("file")).replace("`", "%60").replace("|", "%7C")
-        lines.append(f"| {row['role']} | `{name}` | {_display(row.get('size_bytes'))} | `{_display(row.get('sha256'))}` |")
+        lines.append(f"| {_cell(row['role'])} | `{_cell(row.get('file'))}` | {_cell(_display(row.get('size_bytes')))} | "
+                     f"`{_cell(_display(row.get('sha256')))}` |")
     lines.extend(f"- Warning: {row['role']} changed while it was read. Its hash may not match the analyzed data."
                  for row in rows if row.get("changed_during_analysis"))
     return lines + [""]
@@ -542,7 +567,7 @@ def _provenance_markdown(summary):
 def _baseline_markdown(baseline, corr):
     if not baseline:
         return ["- Baseline: none. Points use absolute volume, which cannot separate an attack from a busy site."]
-    lines = [f"- Baseline: `{baseline['run']}` (score {_display(baseline['dos_score'])})"]
+    lines = [f"- Baseline: `{_cell(baseline['run'])}` (score {_display(baseline['dos_score'])})"]
     lines.extend(f"- Baseline warning: {note}" for note in baseline["notes"])
     if corr["within_baseline"]:
         lines.append("- Above a fixed threshold but normal for this baseline, so not scored: "
@@ -663,6 +688,7 @@ def _format_diff_markdown(diff_data: dict[str, Any]) -> str:
         lines.append(f"- Incident scored against this baseline: **{scored['verdict']}** (score: {scored['dos_score']}/100)")
         for name, detail in scored["score_details"].items():
             lines.append(f"  - `{name}` (+{scored['score_points'].get(name, 0)}):{_measured(detail)}")
+    lines.extend(f"- **Note:** {note}" for note in diff_data["reading_notes"])
     lines.append(f"- Comparison: {diff_data['comparison_status']}")
     for warning in diff_data["comparison_notes"]:
         lines.append(f"- {warning}")
@@ -766,6 +792,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     score = correlation["dos_score"]
     score_text = "N/A" if score is None else f"{score}/100"
     summary["correlation"] = correlation
+    summary["reading_notes"] = _reading_notes(correlation, timeline)
 
     top_offenders = _collect_top_offenders(eligible_artifacts, top_n=top_n)
     summary["top_offenders"] = top_offenders
@@ -788,6 +815,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
           ("%" if info["coverage_pct"] is not None else "")
           for name, info in quality["logs"].items()],
         f"- Verdict: **{correlation['verdict']}** (score: {score_text})",
+        *[f"- **Note:** {note}" for note in summary["reading_notes"]],
         f"- Scoring policy: `{correlation['policy']}`",
         *_baseline_markdown(baseline, correlation),
         f"- Offset for unzoned dates: `{args.log_timezone or 'local to each log'}`",
@@ -962,7 +990,7 @@ def _diff_run(data: dict[str, Any]) -> _Run:
                   if info["eligible_for_scoring"] and info["unparsed_lines"]}
     missing_ips = set()
     timeline = {}
-    if version == __version__:
+    if version in COMPATIBLE_VERSIONS:
         limit = _count(data["top_n"])
         if not limit:
             raise ValueError("Invalid ranking limit.")
@@ -993,7 +1021,7 @@ def _diff_run(data: dict[str, Any]) -> _Run:
         raise ValueError("Unsupported summary version or scoring policy. Re-analyze the evidence.")
     if json.dumps(corr, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Inconsistent score, verdict or signals. Regenerate the summary.")
-    if version == __version__ and data["baseline"] is not None:
+    if version in COMPATIBLE_VERSIONS and data["baseline"] is not None:
         # Judge both runs on the same basis. diff supplies its own baseline.
         corr, timeline = rules.correlate(eligible, quality["usable_sources"], data["top_n"])
     if status == "insufficient_evidence":
@@ -1176,6 +1204,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
         "baseline": a,
         "incident": b,
         "incident_against_baseline": against,
+        "reading_notes": _reading_notes(against) if against else [],
         "max_unparsed_pct": limit,
         "comparison_status": status,
         "comparison_notes": notes,
@@ -1225,7 +1254,8 @@ def build_parser() -> argparse.ArgumentParser:
     --format {{json,md}}      Output format for diff (default: json)
     --max-unparsed PCT      Unparsed log share to tolerate, 0 to 50 (default: 2)
 
-A low score does not rule out an attack. Always review the logs.
+A low score does not rule out an attack, and a strong score does not prove one.
+Always review the logs. The examples/ directory has sample evidence to try.
 
 examples:
   webfx analyze --access normal/access.log --error normal/error.log --log-timezone +07:00 --out runs/baseline
@@ -1289,7 +1319,7 @@ Maintained by {__author__} (v{__version__})
         "diff",
         help="Compare baseline and incident runs, including timed signals",
         description="Compare two summary.json files. Incompatible scores are shown as N/A. "
-                    f"Re-analyze v1.1.2 and v1.2.x evidence for comparisons with v{__version__}.",
+                    f"Re-analyze v1.1.2, v1.2.x and v1.3.0 evidence for comparisons with v{__version__}. v1.4.0 runs can be used as they are.",
     )
     p_diff.add_argument("--run-a", required=True, help="Baseline run directory containing summary.json")
     p_diff.add_argument("--run-b", required=True, help="Incident run directory containing summary.json")
@@ -1305,7 +1335,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return args.func(args)
+        code = args.func(args)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        # The reader, such as head, closed early. Stop the interpreter complaining at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
     except (ValueError, OSError, EOFError, zlib.error, OverflowError, RecursionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

@@ -1,10 +1,10 @@
 # webfx
 
-**Read-only Linux incident triage CLI · v1.4.0**
+**Read-only Linux incident triage CLI · v1.4.1**
 
 WebFX helps you investigate possible denial-of-service (DoS) incidents on Apache servers. It reads logs, socket snapshots and packet captures, points to the minutes that matter, and shows what changed since normal traffic. It runs offline with the Python standard library.
 
-> **A low score does not rule out an attack.** Small, slow or well-disguised floods can score low, and a legitimate surge can score moderate. Use the score to decide where to look, then review the logs.
+> **The score is not proof.** Small, slow or well-disguised attacks can score low. A strong score means that something serious happened, not that it was malicious: legitimate visitors overloading a server can score strong too. Use the score to decide where to look, then review the logs.
 
 ## Install
 
@@ -19,6 +19,10 @@ webfx -v
 ```
 
 To update, run `git pull && ./install.sh`. To remove it, run `./uninstall.sh`.
+
+## Try it with sample evidence
+
+The [examples](examples/) directory has an invented normal morning and an attack. Its README lists the commands and the result to expect.
 
 ## Quick start
 
@@ -80,7 +84,7 @@ Apache logs `AH01382` only with `LogLevel reqtimeout:info` or a more verbose lev
 | 40–69 | Moderate DoS signal |
 | 70–100 | Strong DoS signal |
 
-The score comes from the strongest single minute or snapshot. It is a priority, not a probability. Without a baseline, heavy traffic alone stays below 70. Check the evidence status and warnings before the score: `partial` means that something could not be read or compared.
+The score comes from the strongest single minute or snapshot. It is a priority, not a probability. Without a baseline, heavy traffic alone stays below 70. The report adds notes where a result is easy to misread. Check the evidence status and warnings before the score: `partial` means that something could not be read or compared.
 
 [Scoring and output reference](docs/scoring.md) explains every rule, JSON field, comparison status and limitation.
 
@@ -93,6 +97,8 @@ WebFX never writes to its inputs. It records the SHA-256 and size of each input 
 ```bash
 PYTHONPATH=src pytest tests/
 ```
+
+The scoring rules are frozen for the 1.4 series, so results from 1.4.x releases can be compared with each other.
 
 [Changelog](CHANGELOG.md) · [Releases](https://github.com/kurniawanpputra/webfx/releases) · [Issues](https://github.com/kurniawanpputra/webfx/issues) · [MIT License](LICENSE.md)
 

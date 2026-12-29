@@ -1,21 +1,35 @@
 """Regression tests for incomplete PCAP header visibility and rate semantics."""
 
+import gzip
 import json
 import struct
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
+from helpers import (
+    IP4,
+    TCP,
+    UNREADABLE,
+    analyze_text,
+    block,
+    capture,
+    classic,
+    diff_runs,
+    ether,
+    imported,
+    ip6,
+)
 
-from webfx.capture import parse_capture
+from webfx.capture import is_initial_syn, parse_capture
 from webfx.cli import (
     _assess_evidence,
     _observable_signals,
     _partial_network_rules,
     _Run,
     cmd_diff,
+    main,
 )
-
 
 MAGIC = None
 
@@ -290,3 +304,78 @@ def test_vlan_ipv4_tcp_is_classified_when_flags_are_visible():
     result = _parse_pcap_classic(_capture([(120, packet, len(packet))]), MAGIC)
     assert result["syn_packets"] == 1
     assert result["syn_observation_complete"] is True
+
+
+def test_one_unreadable_packet_does_not_hide_a_syn_flood(tmp_path):
+    stats = imported(tmp_path / "i", capture(6000, [UNREADABLE]))
+    assert stats["pcap"]["syn_unclassified_packets"] == 1
+    assert stats["pcap"]["syn_unclassified_pct"] == 0.02
+    assert stats["buckets"][0]["pcap"]["syn_rate_per_sec"] == 100
+    data = analyze_text(tmp_path / "r", stats=stats)
+    assert "elevated_syn_rate" in data["correlation"]["signals"]
+    assert data["data_quality"]["evidence_status"] == "ok"
+    assert "unreadable for SYN analysis: 0.02% (1 of 6001)" in (tmp_path / "r" / "report.md").read_text()
+
+
+@pytest.mark.parametrize("unreadable,status,undecided", [(1, "comparable", False), (3000, "partial", True)])
+def test_unreadable_packets_that_could_hide_a_flood(tmp_path, capsys, unreadable, status, undecided):
+    flood, quiet = tmp_path / "flood", tmp_path / "quiet"
+    analyze_text(flood, stats=imported(tmp_path / "i1", capture(6000)))
+    data = analyze_text(quiet, stats=imported(tmp_path / "i2", capture(60, [UNREADABLE] * unreadable)))
+    assert any("could hide" in w for w in data["data_quality"]["warnings"]) is undecided
+    result = diff_runs(flood, quiet, capsys)
+    assert result["comparison_status"] == status
+    assert ("elevated_syn_rate" in result["resolved_signals"]) is not undecided
+
+
+def test_invalid_unreadable_count_is_a_clean_error(tmp_path):
+    stats = {"buckets": [{"pcap": {"packets": 5, "syn_rate_per_sec": 1.0, "syn_unclassified_packets": "3"}}]}
+    analyze_text(tmp_path, stats=stats, expected=1)
+
+
+@pytest.mark.parametrize("link,packet,expected", [
+    (1, ether(0x86DD, ip6()), True),
+    (1, ether(0x86DD, ip6(0, bytes([6, 0]) + bytes(6) + TCP)), True),
+    (1, ether(0x86DD, ip6(44, bytes([6, 0, 0, 0]) + bytes(4) + TCP)), True),
+    (1, ether(0x86DD, ip6(44, bytes([6, 0, 0, 8]) + bytes(4) + TCP)), None),
+    (1, ether(0x86DD, ip6(58, bytes(8))), False),
+    (1, ether(0x86DD, ip6(50, bytes(40))), None),
+    (1, ether(0x0026, b"\x42\x42\x03" + bytes(35)), False),
+    (1, ether(0x0026, b"\xaa\xaa\x03" + bytes(35)), None),
+    (1, ether(0x88CC, bytes(30)), False),
+    (113, bytes(14) + b"\x08\x00" + IP4, True),
+    (276, b"\x86\xdd" + bytes(18) + ip6(), True),
+    (101, IP4, True), (101, ip6(), True), (0, bytes(4) + IP4, True), (105, IP4, None), (1, b"", None),
+])
+def test_link_types_and_headers(link, packet, expected):
+    assert is_initial_syn(packet, len(packet), link) is expected
+
+
+@pytest.mark.parametrize("cut", [1, 60, 69])
+def test_cut_off_capture_keeps_complete_packets(tmp_path, cut):
+    (tmp_path / "c.pcap").write_bytes(classic(5)[:-cut])
+    stats = tmp_path / "s.json"
+    assert main(["import-stats", "--pcap", str(tmp_path / "c.pcap"), "--out", str(stats)]) == 0
+    assert json.loads(stats.read_text())["pcap"]["packets"] == 4
+    data = analyze_text(tmp_path / "r", "--pcap-summary", stats)
+    assert any("ends mid-packet" in w for w in data["data_quality"]["warnings"])
+
+
+@pytest.mark.parametrize("options,units", [(b"", 10**6), (struct.pack("<HHB3x", 9, 1, 9), 10**9),
+                                           (struct.pack("<HHB3x", 9, 1, 0x8A), 1024)])
+def test_pcapng_rates_and_clock_resolution(options, units):
+    packet = ether(0x0800, IP4)
+    ticks = 1766541000 * units
+    data = block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    data += block(1, struct.pack("<HHI", 1, 0, 65535) + options)
+    data += block(6, struct.pack("<IIIII", 0, ticks >> 32, ticks & 0xFFFFFFFF, len(packet), len(packet)) + packet) * 6
+    result = parse_capture(data)
+    assert result["format"] == "pcapng" and result["syn_packets"] == 6
+    assert result["buckets"][0]["start_utc"] == "2025-12-24T01:50:00Z"
+    assert parse_capture(data[:-10])["packets"] == 5
+
+
+def test_compressed_capture(tmp_path):
+    (tmp_path / "c.pcap.gz").write_bytes(gzip.compress(classic(3)))
+    assert main(["import-stats", "--pcap", str(tmp_path / "c.pcap.gz"), "--out", str(tmp_path / "s.json")]) == 0
+    assert json.loads((tmp_path / "s.json").read_text())["pcap"]["packets"] == 3

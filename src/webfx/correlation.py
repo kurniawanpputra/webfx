@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from statistics import median
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from typing import Any
 
 from .timeline import MIN_LOG_COVERAGE_PCT, canonical_ip, minute_key, timing_eligible

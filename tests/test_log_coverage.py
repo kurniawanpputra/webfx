@@ -1,11 +1,15 @@
 import json
 import sys
 from pathlib import Path
+
 import pytest
+
 # Prefer the source in this checkout over an older installed WebFX.
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if (_SRC / "webfx" / "cli.py").is_file() and str(_SRC) not in sys.path[:1]:
     sys.path.insert(0, str(_SRC))
+
+from helpers import analyze_text, diff_runs, line, traffic, usual
 
 from webfx.cli import main
 
@@ -103,3 +107,63 @@ def test_partial_error_log_cannot_resolve_slow_http(tmp_path, capsys):
     assert result["new_signals"] is None and result["resolved_signals"] is None
     assert "request_timeout_burst" in result["unassessable_signals"]
     assert result["temporal_deltas"]["header_timeouts"] is None
+
+
+@pytest.mark.parametrize("bad,extra,status", [
+    (1, [], "comparable"), (12, [], "comparable"), (13, [], "not_comparable"),
+    (1, ["--max-unparsed", "0"], "not_comparable"), (60, ["--max-unparsed", "10"], "comparable"),
+])
+def test_unparsed_tolerance(tmp_path, capsys, bad, extra, status):
+    a, b = tmp_path / "a", tmp_path / "b"
+    log = traffic(10)
+    analyze_text(a, access=log)
+    broken = '203.0.113.5 - - [24/Dec/2026:09:00:01\n'
+    analyze_text(b, access="".join(log.splitlines(True)[bad:]) + broken * bad)
+    result = diff_runs(a, b, capsys, *extra)
+    assert result["comparison_status"] == status
+    tolerated = [n for n in result["comparison_notes"] if "tolerance" in n]
+    assert bool(tolerated) is (status == "comparable")
+    assert not tolerated or f"incident {bad} (" in tolerated[0]
+
+
+@pytest.mark.parametrize("value", ["-1", "51", "nan"])
+def test_invalid_tolerance(tmp_path, capsys, value):
+    analyze_text(tmp_path, access=traffic(1))
+    assert main(["diff", "--run-a", str(tmp_path), "--run-b", str(tmp_path), f"--max-unparsed={value}"]) == 1
+    assert "--max-unparsed" in capsys.readouterr().err
+
+
+def test_debian_vhost_prefix(tmp_path):
+    log = analyze_text(tmp_path, access=line(1, prefix="www.example.id:443 ") * 3 + line(2, ip="2001:db8::1"))
+    log = log["artifacts"]["access_log"]
+    assert log["unparsed_count"] == 0 and log["top_vhosts"] == [["www.example.id:443", 3]]
+    assert dict(log["top_ips"]) == {"110.1.2.3": 3, "2001:db8::1": 1}
+
+
+@pytest.mark.parametrize("request_text", [r"\x16\x03\x01", r'GET /?q=\"a\" HTTP/1.1', "", "GET /a b c d", "-"])
+def test_malformed_requests_are_kept(tmp_path, request_text):
+    log = analyze_text(tmp_path, access=line(1, request=request_text, status=400))["artifacts"]["access_log"]
+    assert log["parsed_requests"] == 1 and log["unparsed_count"] == 0
+
+
+def test_query_strings_do_not_split_a_target(tmp_path):
+    log = analyze_text(tmp_path, access="".join(line(i, path=f"/find?q={i}") for i in range(50)))
+    assert log["top_offenders"]["top_paths"] == [{"path": "/find", "count": 50}]
+
+
+def test_apache_22_error_log(tmp_path):
+    data = analyze_text(tmp_path, error="[Sun Dec 04 04:47:44 2005] [error] [client 192.0.2.1] denied\n"
+                                   "[Sun Dec 04 04:47:45 2005] [error] server reached MaxClients setting, consider\n")
+    assert data["artifacts"]["error_log"]["unparsed_count"] == 0
+    assert data["timeline"]["capacity_events"] == 1
+
+
+def test_rotated_logs_are_joined(tmp_path):
+    data = analyze_text(tmp_path, access=[usual(0, 30), usual(0, 40), usual(1, 50)])
+    log = data["artifacts"]["access_log"]
+    assert log["parsed_requests"] == 120 and len(log["files"]) == 3 and len(data["inputs"]) == 3
+    assert [m["count"] for m in log["minutes"]] == [70, 50]
+
+
+def test_same_file_twice_is_refused(tmp_path):
+    analyze_text(tmp_path, access=[line(1), line(1)], expected=1)

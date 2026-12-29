@@ -1,0 +1,2 @@
+[Tue Dec 08 09:00:00.000000 2026] [mpm_event:notice] [pid 812:tid 812] AH00489: Apache/2.4.58 configured -- resuming normal operations
+[Tue Dec 08 09:12:40.000000 2026] [mpm_event:error] [pid 812:tid 812] AH00484: server reached MaxRequestWorkers setting, consider raising the MaxRequestWorkers setting

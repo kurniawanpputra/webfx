@@ -432,14 +432,14 @@ def test_bad_json_encoding_and_keys(tmp_path, capsys, prefix):
     _compare_runs(capsys, a, b, expected=1)
 
 
-def test_legacy_without_quality(tmp_path, capsys):
+def test_summary_without_quality_is_rejected(tmp_path, capsys):
     a = _make_run(tmp_path / "a", access="".join(_access_records()))
     b = _make_run(tmp_path / "b", access="".join(_access_records()))
     path = b / "summary.json"
     data = json.loads(path.read_text())
     del data["data_quality"]
     path.write_text(json.dumps(data))
-    assert _compare_runs(capsys, a, b)["deltas"]["dos_score"] == 0
+    _compare_runs(capsys, a, b, expected=1)
 
 
 @pytest.mark.parametrize("flag", ["--ss", "--pcap"])
@@ -564,7 +564,7 @@ def test_bad_parameters_preserve_previous_run(tmp_path, capsys, option, value):
 
 
 @pytest.mark.parametrize("timeout,keepalive,points", [
-    ("60", "9", 10), ("59", "10", 10), ("59", "9999ms", 0), ("59", "10000ms", 10),
+    ("61", "9", 10), ("60", "9", 0), ("59", "10", 10), ("59", "9999ms", 0), ("59", "10000ms", 10),
     ("nan", "inf", 0), ("-1", "0", 0),
 ])
 def test_directive_names_ignore_case(tmp_path, timeout, keepalive, points):
@@ -582,7 +582,7 @@ def test_directive_names_ignore_case(tmp_path, timeout, keepalive, points):
     ("timeline.peak_rps", 0), ("timeline.windows", []), ("timeline.clocks", {}),
     ("correlation.policy", "unknown"), ("correlation.score_points", {}),
     ("correlation.score_basis", "somewhere"), ("correlation.telemetry_peaks", {}),
-    ("version", "1.1.2"), ("version", "2.0.0"), ("top_n", 0), ("log_timezone", "??"),
+    ("correlation.policy", "minute-v3"), ("top_n", 0), ("log_timezone", "??"),
     ("artifacts.access_log.minutes", []), ("artifacts.access_log.top_ip_share", 0.5999),
     ("artifacts.apache_conf.risk_flags", []),
 ])
@@ -613,40 +613,22 @@ def test_inconsistent_minutes_rejected(tmp_path, capsys, field, value):
     _compare_runs(capsys, root, root, expected=1)
 
 
-def test_cross_version_policy_and_legacy_comparisons(tmp_path, capsys):
-    # Minimal v1.1.2 socket run, including the original correlation fields.
-    def legacy(name, count):
-        path = tmp_path / name
-        path.mkdir()
-        high = count >= 300
-        obj = {
-            "tool": "webfx", "version": "1.1.2",
-            "artifacts": {"pcap_summary": {"buckets": [{"sockets": {"estab": count}}]}},
-            "correlation": {
-                "dos_score": 20 if high else 0, "verdict": "low / baseline signal",
-                "signals": ["high_established_tcp_sockets"] if high else [],
-                "telemetry_peaks": {"max_established_tcp": count, "max_time_wait_tcp": None,
-                                    "max_syn_recv_tcp": None, "peak_syn_rate_per_sec": None,
-                                    "peak_pkt_rate_per_sec": None}
-            }
-        }
-        (path / "summary.json").write_text(json.dumps(obj))
-        return path
-
-    old_a, old_b = legacy("one", 0), legacy("two", 300)
+def test_older_scoring_policy_explains_what_to_do(tmp_path, capsys):
     new = _make_run(tmp_path / "new", sockets={"estab": 0})
-    assert _compare_runs(capsys, old_a, old_b)["deltas"]["dos_score"] == 20
-    for a, b in ((old_b, new), (new, old_b)):
-        data = _compare_runs(capsys, a, b)
-        assert data["comparison_status"] == "not_comparable"
-        assert data["new_signals"] is None and data["resolved_signals"] is None
-        assert data["deltas"]["dos_score"] is None
-        assert "Different scoring policies" in _compare_runs(capsys, a, b, "md")
+    old = tmp_path / "old"
+    old.mkdir()
+    data = json.loads((new / "summary.json").read_text())
+    data.update(version="1.1.2")
+    del data["correlation"]["policy"]
+    (old / "summary.json").write_text(json.dumps(data))
+    for a, b in ((old, new), (new, old)):
+        assert main(["diff", "--run-a", str(a), "--run-b", str(b)]) == 1
+        assert "Analyze the original evidence again" in capsys.readouterr().err
 
 
 def test_help_and_version(capsys):
     for args, expected in [(["-v"], f"webfx {__version__}"), (["-h"], "--log-timezone"),
-                           (["analyze", "-h"], "AH01382"), (["diff", "-h"], "v1.1.2"),
+                           (["analyze", "-h"], "AH01382"), (["diff", "-h"], "scoring policy"),
                            (["import-stats", "-h"], "PCAPNG")]:
         with pytest.raises(SystemExit) as exit_code:
             main(args)

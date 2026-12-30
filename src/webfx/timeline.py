@@ -10,6 +10,8 @@ from functools import lru_cache
 from ipaddress import ip_address, ip_network
 from typing import Any
 
+from .files import GZIP_ERRORS, is_gzip
+
 MIN_LOG_COVERAGE_PCT = 50
 
 _MONTHS = {m.lower(): i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
@@ -23,6 +25,14 @@ _QUOTED = r'[^"\\]*(?:\\.[^"\\]*)*'
 # The optional first field is the vhost:port prefix of Debian's vhost_combined format.
 _ACCESS = re.compile(
     r"^(?:(?P<vhost>[^\s:]+:\d{1,5})\s+)??(?P<peer>\S+)\s+\S+\s+\S+\s+\[(?P<stamp>[^\]]*)\]\s+"
+    rf'"(?P<request>{_QUOTED})"\s+(?P<status>[1-5][0-9]{{2}})(?=\s|$)'
+    rf'(?:\s+\S+\s+"(?P<referer>{_QUOTED})"\s+"(?P<agent>{_QUOTED})")?'
+)
+# A login name can contain spaces. Apache writes a quote inside a name as \", so the first
+# ] "  after the name is the real end of the timestamp, whatever a client sends.
+_ACCESS_SPACED_USER = re.compile(
+    r"^(?:(?P<vhost>[^\s:]+:\d{1,5})\s+)?(?P<peer>\S+)\s+\S+\s"
+    r'(?:[^"\\]|\\.)*?\s\[(?P<stamp>[^\]\[]{1,100})\]\s+'
     rf'"(?P<request>{_QUOTED})"\s+(?P<status>[1-5][0-9]{{2}})(?=\s|$)'
     rf'(?:\s+\S+\s+"(?P<referer>{_QUOTED})"\s+"(?P<agent>{_QUOTED})")?'
 )
@@ -50,6 +60,11 @@ _CAPACITY = re.compile(
     r"(?:server reached Max(?:RequestWorkers|Clients)\b|scoreboard is full\b)",
     re.I,
 )
+# The event MPM logs this once (AH10159) when it can no longer keep spare threads.
+_NEAR_CAPACITY = re.compile(
+    r"^(?:\[pid [^\]]+\]\s*)?(?:AH\d{5}:\s+)?server is within MinSpareThreads of MaxRequestWorkers\b",
+    re.I,
+)
 CRITICAL_LEVELS = ("emerg", "alert", "crit")
 
 
@@ -74,15 +89,15 @@ def _second(stamp: str, offset: timezone | None) -> datetime | None:
         common = _COMMON.fullmatch(stamp)
         if common:
             day, month, year, h, minute, sec = common.groups()
-            fields = (year, _MONTHS[month.lower()], day, h, minute, sec)
+            fields = [year, _MONTHS[month.lower()], day, h, minute, sec]
         elif error := _APACHE.fullmatch(stamp):
             month, day, h, minute, sec, year = error.groups()
-            fields = (year, _MONTHS[month.lower()], day, h, minute, sec)
+            fields = [year, _MONTHS[month.lower()], day, h, minute, sec]
         elif iso := _ISO.fullmatch(stamp):
-            fields = iso.groups()
+            fields = list(iso.groups())
         else:
             return None
-        dt = datetime(*map(int, fields), tzinfo=offset)
+        dt = datetime(*map(int, fields)).replace(tzinfo=offset)  # type: ignore[arg-type]
         return dt.astimezone(timezone.utc) if offset else dt
     except (ValueError, KeyError, OverflowError):
         return None
@@ -148,10 +163,14 @@ def client_ip(value: str | None) -> str | None:
     return None
 
 
-def _read(path):
-    opener = gzip.open if path.suffix.lower() == ".gz" else open
+def _read(path, damaged):
+    """Yield every readable line. A damaged gzip file is noted, not fatal."""
+    opener = gzip.open if is_gzip(path) else open
     with opener(path, "rt", encoding="utf-8", errors="replace") as stream:
-        yield from stream
+        try:
+            yield from stream
+        except GZIP_ERRORS:
+            damaged.append(str(path))
 
 
 def _rank(counts, limit):
@@ -171,6 +190,7 @@ def _minute():
         "body": 0,
         "critical": 0,
         "capacity": 0,
+        "near_capacity": 0,
         "matched": Counter(),
         "paths": Counter(),
         "agents": Counter(),
@@ -217,13 +237,13 @@ def _compact(key, row, access, known):
         result["top_agent"], result["top_agent_count"] = _leader(row["agents"])
     else:
         result.update(errors=row["errors"], header=row["header"], body=row["body"],
-                      critical=row["critical"], capacity=row["capacity"])
+                      critical=row["critical"], capacity=row["capacity"], near_capacity=row["near_capacity"])
     return result
 
 
-def parse_log(paths, *, access, offset=None, error_log=None, limit=10, known_networks=None) -> dict[str, Any]:
+def parse_log(sources, *, access, offset=None, error_log=None, limit=10, known_networks=None) -> dict[str, Any]:
     """Parse one log, given as one or more rotated files. A missing time never becomes epoch zero."""
-    paths_in = [paths] if not isinstance(paths, (list, tuple)) else list(paths)
+    files = [sources] if not isinstance(sources, (list, tuple)) else list(sources)
     pattern = _ACCESS if access else _ERROR
     peers = {
         r["start"]: r["peers"]
@@ -232,19 +252,28 @@ def parse_log(paths, *, access, offset=None, error_log=None, limit=10, known_net
     }
     rows: dict[str | None, dict[str, Any]] = {}
     open_minutes: deque[str] = deque()
-    statuses, levels, methods, paths, ips, vhosts, networks = (Counter() for _ in range(7))
+    statuses: Counter[str] = Counter()
+    levels: Counter[str] = Counter()
+    methods: Counter[str] = Counter()
+    paths: Counter[str] = Counter()
+    ips: Counter[str] = Counter()
+    vhosts: Counter[str] = Counter()
+    networks: Counter[str] = Counter()
     malformed = 0
-    samples = []
+    samples: list[dict[str, Any]] = []
+    damaged: list[str] = []
     offsets: Counter[str] = Counter()
     assumed = 0
     total = missed = missing_time = missing_ip = parsed = 0
     reason = "unparsed_access_line" if access else "unparsed_error_line"
-    records = ((name, number, text) for name in paths_in for number, text in enumerate(_read(name), 1))
+    records = ((name, number, text) for name in files for number, text in enumerate(_read(name, damaged), 1))
     for total, (path, number, line) in enumerate(records, 1):  # noqa: B007
         line = line.strip()
         if not line:
             continue
         match = pattern.match(line)
+        if not match and access:
+            match = _ACCESS_SPACED_USER.match(line)
         if not match:
             missed += 1
             if len(samples) < 20:
@@ -324,11 +353,13 @@ def parse_log(paths, *, access, offset=None, error_log=None, limit=10, known_net
             elif level in CRITICAL_LEVELS:
                 row["critical"] += 1
             # Apache 2.2 has neither module names nor AH codes.
-            if (not module or module.startswith(("mpm_", "core"))) and _CAPACITY.match(match["message"]):
-                row["capacity"] += 1
+            if not module or module.startswith(("mpm_", "core")):
+                row["capacity"] += bool(_CAPACITY.match(match["message"]))
+                row["near_capacity"] += bool(_NEAR_CAPACITY.match(match["message"]))
     data = {
-        "file": str(paths_in[0]),
-        "files": [str(name) for name in paths_in],
+        "file": str(files[0]),
+        "files": [str(name) for name in files],
+        "damaged_files": damaged,
         "total_lines": total,
         "unparsed_count": missed,
         "unparsed_sample": samples,
@@ -436,12 +467,15 @@ def validate_minutes(log, access):
             count = _count(row["header"]) + _count(row["body"])
             errors += _count(row["errors"])
             critical += _count(row["critical"])
-            if count + row["errors"] + row["critical"] > n or _count(row["capacity"]) > n:
+            if count + row["errors"] + row["critical"] > n or max(
+                    _count(row["capacity"]), _count(row["near_capacity"])) > n:
                 raise ValueError("Inconsistent error minute.")
         if peers > count:
             raise ValueError("More timeout peers than events.")
         unattributed += count - peers
         events += count
+    if not isinstance(log["damaged_files"], list) or not all(isinstance(name, str) for name in log["damaged_files"]):
+        raise ValueError("Invalid list of damaged files.")
     offsets = log["recorded_offsets"]
     if (
         not isinstance(offsets, dict)

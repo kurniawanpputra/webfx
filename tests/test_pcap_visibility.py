@@ -22,14 +22,10 @@ from helpers import (
 )
 
 from webfx.capture import is_initial_syn, parse_capture
-from webfx.cli import (
-    _assess_evidence,
-    _observable_signals,
-    _partial_network_rules,
-    _Run,
-    cmd_diff,
-    main,
-)
+from webfx.cli import main
+from webfx.compare import cmd_diff
+from webfx.evidence import assess_evidence
+from webfx.runs import Run, _observable_signals, _partial_network_rules
 
 MAGIC = None
 
@@ -237,7 +233,7 @@ def test_analysis_marks_incomplete_syn_visibility_as_partial_evidence():
             "buckets": result["buckets"],
         }
     }
-    quality = _assess_evidence(artifacts)
+    quality = assess_evidence(artifacts)
     assert quality["evidence_status"] == "partial"
     assert "pcap" in quality["usable_sources"]
     assert any("SYN-rate analysis is incomplete" in w for w in quality["warnings"])
@@ -257,7 +253,7 @@ def test_invalid_tcp_data_offset_is_unknown_not_zero():
 def test_diff_does_not_report_syn_signal_resolved_when_flags_are_unobservable(
     tmp_path: Path, monkeypatch, capsys
 ):
-    import webfx.cli as cli
+    from webfx import compare
 
     run_a = tmp_path / "complete"
     run_b = tmp_path / "truncated"
@@ -268,20 +264,20 @@ def test_diff_does_not_report_syn_signal_resolved_when_flags_are_unobservable(
 
     common = {"evidence_status": "partial", "dos_score": 20,
               "verdict": "low / baseline signal", "policy": "minute-v1"}
-    complete = _Run(
+    complete = Run(
         metrics=dict(common, dos_score=40),
         observable={"elevated_syn_rate", "high_packet_rate"},
         timeout_fields=set(), signals={"elevated_syn_rate"},
         incomplete_logs=set(), timeline={}, missing_ips=set(), partial_network=set(),
     )
-    truncated = _Run(
+    truncated = Run(
         metrics=dict(common, dos_score=20),
         observable={"high_packet_rate"},
         timeout_fields=set(), signals=set(),
         incomplete_logs=set(), timeline={}, missing_ips=set(), partial_network=set(),
     )
     loaded = {run_a / "summary.json": complete, run_b / "summary.json": truncated}
-    monkeypatch.setattr(cli, "_load_run", lambda path: loaded[Path(path)])
+    monkeypatch.setattr(compare, "load_run", lambda path: loaded[Path(path)])
 
     assert cmd_diff(Namespace(run_a=str(run_a), run_b=str(run_b), format="json")) == 0
     result = json.loads(capsys.readouterr().out)

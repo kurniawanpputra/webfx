@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import gzip
-import mmap
+import io
 import struct
 from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
+
+from .files import GZIP_ERRORS, is_gzip
 
 # Classic PCAP byte order and timestamp units per second.
 _CLASSIC = {
@@ -17,6 +18,7 @@ _CLASSIC = {
     "4d3cb2a1": ("<", 1_000_000_000), "a1b23c4d": (">", 1_000_000_000),
 }
 _PCAPNG = "0a0d0d0a"
+_MAX_RECORD = 1 << 26  # No real packet is near 64 MiB. A larger length means damage.
 _ETHERNET = 1
 _IPV4, _IPV6 = 0x0800, 0x86DD
 _VLAN = (0x8100, 0x88A8, 0x9100)
@@ -38,11 +40,32 @@ class Packet(NamedTuple):
 
 
 class Tail:
-    """Bytes left over when a capture stops in the middle of a record."""
+    """What a capture lost: a cut-off last record, untimed packets, or everything after damage."""
 
     def __init__(self) -> None:
         self.dropped = 0
         self.untimed = 0
+        self.damaged_at: int | None = None
+
+
+class _Source:
+    """Read a capture front to back, so its size never decides how much memory is needed."""
+
+    def __init__(self, stream: BinaryIO, start: bytes) -> None:
+        self.stream = stream
+        self.pending = start
+        self.at = 0
+        self.broken = False  # The gzip data itself could not be read any further.
+
+    def take(self, size: int) -> bytes:
+        """Return size bytes, or fewer at the end of the readable data."""
+        data, self.pending = self.pending, b""
+        try:
+            data += self.stream.read(size - len(data))
+        except GZIP_ERRORS:
+            self.broken = True
+        self.at += len(data)
+        return data
 
 
 def _tcp_syn(packet: bytes, offset: int, length: int) -> bool | None:
@@ -149,29 +172,30 @@ def is_initial_syn(packet: bytes, original: int, link: int = _ETHERNET) -> bool 
     return None
 
 
-def _classic(data, magic: str, tail: Tail) -> Iterator[Packet]:
-    if len(data) < 24:
+def _classic(source: _Source, magic: str, tail: Tail) -> Iterator[Packet]:
+    header = source.take(24)
+    if len(header) < 24:
         raise ValueError("Truncated PCAP global header.")
     endian, units = _CLASSIC[magic]
-    _, major, minor, _, _, snaplen, link = struct.unpack_from(endian + "IHHiIII", data)
+    _, major, minor, _, _, snaplen, link = struct.unpack(endian + "IHHiIII", header)
     if (major, minor) != (2, 4) or not snaplen:
         raise ValueError("Expected classic PCAP 2.4 with a positive snap length.")
     link &= 0xFFFF
-    offset, size = 24, len(data)
     record = struct.Struct(endian + "IIII")
-    while offset < size:
-        if size - offset < 16:
-            tail.dropped = size - offset
+    while True:
+        start = source.at
+        head = source.take(16)
+        if len(head) < 16:
+            tail.dropped = len(head)
             return
-        second, fraction, captured, original = record.unpack_from(data, offset)
-        if fraction >= units or not 0 < captured <= min(snaplen, original):
-            raise ValueError(f"Invalid PCAP record at byte {offset}.")
-        if offset + 16 + captured > size:
-            tail.dropped = size - offset
+        second, fraction, captured, original = record.unpack(head)
+        if fraction >= units or not 0 < captured <= min(snaplen, original, _MAX_RECORD):
+            raise ValueError(f"Invalid PCAP record at byte {start}.")
+        data = source.take(captured)
+        if len(data) < captured:
+            tail.dropped = 16 + len(data)
             return
-        offset += 16
-        yield Packet(second, second + fraction / units, link, data[offset:offset + captured], original)
-        offset += captured
+        yield Packet(second, second + fraction / units, link, data, original)
 
 
 def _resolution(options: bytes, endian: str) -> tuple[int, int]:
@@ -190,56 +214,56 @@ def _resolution(options: bytes, endian: str) -> tuple[int, int]:
     return units, shift
 
 
-def _pcapng(data, tail: Tail) -> Iterator[Packet]:
-    offset, size = 0, len(data)
+def _pcapng(source: _Source, tail: Tail) -> Iterator[Packet]:
     endian = None
     interfaces: list[tuple[int, int, int, int]] = []  # snap length, link, units, shift
     section_end = None
-    while offset < size:
-        left = size - offset
-        if left < 12:
-            tail.dropped = left
-            return
-        header = data[offset:offset + 4] == b"\x0a\x0d\x0d\x0a"
+    while True:
+        start = source.at
+        block = source.take(12)  # Every block is at least this long.
+        if len(block) < 12:
+            tail.dropped = len(block)
+            break
+        header = block[:4] == b"\x0a\x0d\x0d\x0a"
         if header:
-            if section_end is not None and section_end != offset:
+            if section_end is not None and section_end != start:
                 raise ValueError("Invalid PCAPNG section length.")
-            endian = {"4d3c2b1a": "<", "1a2b3c4d": ">"}.get(data[offset + 8:offset + 12].hex())
+            endian = {"4d3c2b1a": "<", "1a2b3c4d": ">"}.get(block[8:12].hex())
             interfaces.clear()
         if not endian:
             raise ValueError("Invalid PCAPNG byte order.")
-        kind, length = struct.unpack_from(endian + "II", data, offset)
-        end = offset + length
-        if length < 12 or length % 4:
+        kind, length = struct.unpack_from(endian + "II", block)
+        if length < 12 or length % 4 or length > _MAX_RECORD:
             raise ValueError("Invalid PCAPNG block.")
-        if end > size:
-            tail.dropped = left
+        block += source.take(length - 12)
+        if len(block) < length:
+            tail.dropped = len(block)
             return
-        if struct.unpack_from(endian + "I", data, end - 4)[0] != length:
+        if struct.unpack_from(endian + "I", block, length - 4)[0] != length:
             raise ValueError("Mismatched PCAPNG block lengths.")
         if header:
             if length < 28:
                 raise ValueError("Short PCAPNG section.")
-            major, _, section = struct.unpack_from(endian + "HHq", data, offset + 12)
+            major, _, section = struct.unpack_from(endian + "HHq", block, 12)
             if major != 1 or section < -1:
                 raise ValueError("Unsupported PCAPNG section.")
-            section_end = None if section == -1 else end + section
+            section_end = None if section == -1 else start + length + section
         elif kind == 1:
             if length < 20:
                 raise ValueError("Short PCAPNG interface block.")
-            link, _, snaplen = struct.unpack_from(endian + "HHI", data, offset + 8)
-            interfaces.append((snaplen, link, *_resolution(data[offset + 16:end - 4], endian)))
+            link, _, snaplen = struct.unpack_from(endian + "HHI", block, 8)
+            interfaces.append((snaplen, link, *_resolution(block[16:length - 4], endian)))
         elif kind in (2, 3, 6):
             simple = kind == 3
             fixed = 16 if simple else 32
             if length < fixed or not interfaces:
                 raise ValueError("Invalid PCAPNG packet block.")
             if simple:
-                original = struct.unpack_from(endian + "I", data, offset + 8)[0]
+                original = struct.unpack_from(endian + "I", block, 8)[0]
                 index, captured = 0, min(original, interfaces[0][0] or original)
             else:
-                index = struct.unpack_from(endian + ("H" if kind == 2 else "I"), data, offset + 8)[0]
-                captured, original = struct.unpack_from(endian + "II", data, offset + 20)
+                index = struct.unpack_from(endian + ("H" if kind == 2 else "I"), block, 8)[0]
+                captured, original = struct.unpack_from(endian + "II", block, 20)
             if (index >= len(interfaces) or not 0 < captured <= original
                     or captured > (interfaces[index][0] or original)
                     or fixed + ((captured + 3) & ~3) > length):
@@ -248,13 +272,10 @@ def _pcapng(data, tail: Tail) -> Iterator[Packet]:
                 tail.untimed += 1  # Simple packets carry no timestamp.
             else:
                 _, link, units, shift = interfaces[index]
-                high, low = struct.unpack_from(endian + "II", data, offset + 12)
+                high, low = struct.unpack_from(endian + "II", block, 12)
                 ticks = (high << 32) | low
-                start = offset + 28
-                yield Packet(ticks // units + shift, ticks / units + shift, link,
-                             data[start:start + captured], original)
-        offset = end
-    if section_end not in (None, offset):
+                yield Packet(ticks // units + shift, ticks / units + shift, link, block[28:28 + captured], original)
+    if not tail.dropped and section_end not in (None, source.at):
         raise ValueError("Incomplete PCAPNG capture.")
 
 
@@ -267,46 +288,62 @@ def _utc(second: int) -> str:
     return datetime.fromtimestamp(second, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def parse_capture(data) -> dict[str, Any]:
-    """Aggregate a capture. Complete packets before a cut-off tail are kept."""
-    magic = bytes(data[:4]).hex()
+def parse_capture(data: bytes | BinaryIO) -> dict[str, Any]:
+    """Aggregate a capture. Complete packets before a cut-off tail or damage are kept."""
+    stream = io.BytesIO(data) if isinstance(data, (bytes, bytearray, memoryview)) else data
+    start = stream.read(4)
+    if len(start) < 2:
+        raise ValueError("PCAP file is empty.")
+    magic = start.hex()
+    source = _Source(stream, start)
     tail = Tail()
     if magic in _CLASSIC:
-        kind, packets = "pcap-classic", _classic(data, magic, tail)
+        kind, packets = "pcap-classic", _classic(source, magic, tail)
     elif magic == _PCAPNG:
-        kind, packets = "pcapng", _pcapng(data, tail)
+        kind, packets = "pcapng", _pcapng(source, tail)
     else:
         raise ValueError("Invalid or unsupported PCAP magic number.")
 
     rows: dict[int, list[int]] = {}  # packets, bytes, SYNs, unreadable
     links: set[int] = set()
     first = last = None
-    for packet in packets:
-        links.add(packet.link)
-        first = packet.time if first is None else min(first, packet.time)
-        last = packet.time if last is None else max(last, packet.time)
-        row = rows.setdefault(packet.second // 60 * 60, [0, 0, 0, 0])
-        row[0] += 1
-        row[1] += packet.length
-        syn = is_initial_syn(packet.data, packet.length, packet.link)
-        if syn is None:
-            row[3] += 1
-        elif syn:
-            row[2] += 1
+    good_until = 0
+    try:
+        for packet in packets:
+            good_until = source.at
+            links.add(packet.link)
+            first = packet.time if first is None else min(first, packet.time)
+            last = packet.time if last is None else max(last, packet.time)
+            row = rows.setdefault(packet.second // 60 * 60, [0, 0, 0, 0])
+            row[0] += 1
+            row[1] += packet.length
+            syn = is_initial_syn(packet.data, packet.length, packet.link)
+            if syn is None:
+                row[3] += 1
+            elif syn:
+                row[2] += 1
+    except ValueError:
+        # Records have no marker to search for, so nothing after the damage can be trusted.
+        if not rows:
+            raise
+        tail.damaged_at = good_until
+    if source.broken:
+        tail.damaged_at, tail.dropped = good_until, 0
 
     result: dict[str, Any] = {"format": kind, "magic_hex": magic, "link_types": sorted(links),
-                              "truncated_tail_bytes": tail.dropped, "untimed_packets": tail.untimed}
+                              "truncated_tail_bytes": tail.dropped, "untimed_packets": tail.untimed,
+                              "damaged_at_byte": tail.damaged_at}
     if not rows:
         if tail.untimed:
             return result
         raise ValueError("PCAP contains no complete packet records.")
     total, size, syns, unreadable = (sum(row[i] for row in rows.values()) for i in range(4))
     buckets = []
-    for start in sorted(rows):
-        count, length, syn_count, missed = rows[start]
+    for minute in sorted(rows):
+        count, length, syn_count, missed = rows[minute]
         buckets.append({
-            "start_utc": _utc(start),
-            "end_utc": _utc(start + 60),
+            "start_utc": _utc(minute),
+            "end_utc": _utc(minute + 60),
             "pcap": {
                 "packets": count,
                 "bytes": length,
@@ -338,22 +375,7 @@ def parse_capture(data) -> dict[str, Any]:
     return result
 
 
-@contextmanager
-def _contents(path: Path):
-    """Map the file so a large capture does not have to fit in memory."""
-    with path.open("rb") as stream:
-        magic = stream.read(2)
-        if len(magic) < 2:
-            raise ValueError("PCAP file is empty.")
-        if magic == b"\x1f\x8b":
-            with gzip.open(path, "rb") as unpacked:
-                yield unpacked.read()
-            return
-        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as view:
-            yield view
-
-
 def inspect_pcap(path: Path) -> dict[str, Any]:
-    with _contents(path) as data:
-        parsed = parse_capture(data)
+    with gzip.open(path, "rb") if is_gzip(path) else path.open("rb") as stream:
+        parsed = parse_capture(stream)  # type: ignore[arg-type]
     return {"file": str(path), "size_bytes": path.stat().st_size, **parsed}

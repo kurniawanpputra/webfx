@@ -48,7 +48,10 @@ def test_keep_independent_evidence(tmp_path, error):
     data = analyze(tmp_path, 599, 1200, network=True, error=error)
     assert data["data_quality"]["evidence_status"] == "partial"
     assert data["data_quality"]["usable_sources"] == ["sockets"]
-    assert data["correlation"]["dos_score"] == 24
+    # A low result from the sockets alone must not stand in for the unreadable log.
+    assert data["correlation"]["dos_score"] is None
+    assert data["correlation"]["withheld_score"] == 24
+    assert data["correlation"]["verdict"] == "inconclusive"
     assert data["correlation"]["signals"] == ["high_established_tcp_sockets"]
     assert not any(data["top_offenders"].values())
     assert "Excluded from scoring" in (tmp_path / "report.md").read_text()

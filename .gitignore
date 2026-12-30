@@ -3,3 +3,6 @@ __pycache__/
 build/
 .pytest_cache/
 runs/
+.ruff_cache/
+.mypy_cache/
+.coverage

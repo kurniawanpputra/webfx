@@ -9,6 +9,27 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install ruff mypy
+      - run: ruff check .
+      - run: mypy
+      - run: shellcheck install.sh uninstall.sh
+
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y python3-venv python3-pip python3-setuptools python3-wheel
+      - run: ./install.sh
+      - run: test -z "$(git status --porcelain --ignored)"
+      - run: ./uninstall.sh
+
   test:
     runs-on: ubuntu-24.04
     strategy:

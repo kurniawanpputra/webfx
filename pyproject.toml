@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "webfx"
-version = "1.4.2"
+dynamic = ["version"]
 description = "Read-only Linux incident triage CLI for correlating Apache HTTP artifacts with socket snapshots and PCAP summaries"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -16,5 +16,27 @@ dependencies = []
 [project.scripts]
 webfx = "webfx.cli:main"
 
+[tool.setuptools.dynamic]
+version = { attr = "webfx.__version__" }  # The only place to change it is src/webfx/__init__.py.
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/webfx/cli.py" = ["E501"]  # Example commands in the help text stay on one line.
+"tests/*" = ["E402", "E501", "E731", "B"]
+"examples/*" = ["E501"]
+
+[tool.mypy]
+files = ["src"]
+check_untyped_defs = true

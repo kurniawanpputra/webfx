@@ -12,13 +12,14 @@ WebFX calculates a separate activity score for each observed minute, each untime
 | New networks | Volume grew, and the only change is an unusual share from networks absent from the baseline | 10, baseline only |
 | Critical Apache errors | At least 1 `crit`, `alert` or `emerg` entry in a minute | 10 to 20 |
 | Apache capacity | `MaxRequestWorkers` reached or scoreboard full | 25 |
+| Apache near capacity | `AH10159`, within `MinSpareThreads` of `MaxRequestWorkers`. Not added when the limit was reached | 10 |
 | Request timeouts | At least 20 HTTP 408 responses or 20 combined AH01382 header and body timeouts in a minute | 40 to 60 once |
 | Initial TCP SYN rate | At least 50 per second among readable packets | 20 to 50 (at 1,000 per second) |
 | Packet rate | At least 15,000 packets per 60-second bucket | 10 to 20 |
 | Established TCP sockets | At least 300 in one snapshot | 20 to 35 |
 | TIME_WAIT | At least 150 in one snapshot | 10 to 20 |
 | SYN_RECV | At least 50 in one snapshot | 20 to 50 |
-| Apache configuration | `Timeout` at least 60 seconds or `KeepAliveTimeout` at least 10 seconds, with activity evidence | 10 once |
+| Apache configuration | `Timeout` above 60 seconds, Apache's default, or `KeepAliveTimeout` at least 10 seconds, with activity evidence | 10 once |
 
 Points grow with the logarithm of the measurement, so each doubling adds the same amount.
 
@@ -59,6 +60,16 @@ A request and its SYN packets are one event. When SYNs are explained by the logg
 
 An observation stays at 69 or lower unless it grew over a baseline, shows three or more changes in its make-up, or includes a symptom: HTTP 5xx responses, request timeouts, Apache capacity events or SYN_RECV sockets. Heavy traffic alone cannot separate an attack from a popular site.
 
+## Crawlers
+
+When at least half of the requests in a minute name a well-known crawler as their user agent, `crawler` records the name. The observation then stays at 69 or lower, unless volume grew at least 10 times over the baseline or a symptom is present. All signals remain listed. Anyone can copy a crawler's name, so check the addresses with the method that its operator publishes, usually a reverse and forward DNS lookup.
+
+## Evidence that could not be assessed
+
+A log below 50% coverage, an access log without usable times, an error log with timeouts but without usable times, a damaged gzip file and a capture with a corrupt record are listed in `unassessed_sources`. The attack may be in the missing part. If the rest scores below 40, the verdict is `inconclusive`, `dos_score` is `null` and `withheld_score` holds the number. Scores of 40 and above are shown, because missing evidence does not weaken what was found. An empty log is not treated as missing.
+
+## Untimed errors
+
 When time coverage fails, a separate count of at least 20 untimed generic error entries can contribute 10 points. Untimed critical and capacity entries are also kept. That count cannot be joined to another observation. Untimed-only errors are labeled separately. An access or timeout log with insufficient timing and no other usable observation cannot establish a baseline.
 
 The standard verdict bands are **0–39** low / baseline signal, **40–69** moderate DoS signal and **70–100** strong DoS signal. These are provisional triage thresholds. A score of 80 does not mean an 80% probability of attack, and a strong score does not show intent. Real visitors who overload a server produce volume and 5xx errors too. Validate each finding against the server's normal workload, collection period and operational context.
@@ -75,12 +86,15 @@ The standard verdict bands are **0–39** low / baseline signal, **40–69** mod
 | `pcap_summary.buckets[].pcap.syn_observation_complete`, `syn_unclassified_packets` | Whether SYN flags could be classified in every packet in that minute |
 | `pcap_summary.buckets[].pcap.new_conn_rate_per_sec` | `null`; packet counts alone do not identify new TCP connections |
 | `correlation.score_basis`, `score_points`, `score_details`, `explanations` | Which observation determined the score, the measured values, the baseline values and why |
+| `correlation.withheld_score`, `unassessed_sources` | The score that was withheld, and the sources that could not be assessed in full |
+| `correlation.crawler` | The crawler that most requests in the scored minute claim to be |
+| `artifacts.*.damaged_files`, `pcap.damaged_at_byte` | Damaged gzip logs, and where the readable part of a capture ends |
 | `correlation.score_limited`, `within_baseline` | Whether the 69-point limit applied, and signals that are normal for the baseline |
 | `reading_notes` | Cautions about this result, such as a surge that may be legitimate |
 | `inputs`, `analyzed_at_utc` | SHA-256, size and role of each input, and when the analysis ran |
 | `timeline.windows[].mix_changes`, `top_path`, `top_agent` | What changed in the traffic, and its main path and user agent |
 | `baseline` | The run used, the SHA-256 of its summary, its peak measurements and any warnings |
-| `timeline.capacity_events`, `critical_entries` | Apache capacity exhaustion and `crit`, `alert` or `emerg` entries |
+| `timeline.capacity_events`, `near_capacity_events`, `critical_entries` | Apache capacity exhaustion, `AH10159` and `crit`, `alert` or `emerg` entries |
 | `top_offenders` | Frequent request peers, paths and error levels. Frequency alone cannot establish responsibility |
 | `incident_against_baseline` | From `diff`: run B scored against run A, when the runs are `comparable` |
 | `incident_report` | From `diff`: the score in the incident's own report if it used `--baseline`. `used_run_a` tells whether that baseline was run A |
@@ -103,7 +117,7 @@ HTTP 408 alone can flag a timeout spike. Only a qualifying `AH01382` cluster mar
 
 ## Comparisons and compatibility
 
-- Supported v1.1.2 summaries can be read with their legacy aggregate scoring policy. v1.4.x summaries use `minute-v3` and can be compared with each other. v1.2.x and v1.3.0 summaries must be regenerated from the original evidence. Different scoring policies are not score-comparable.
+- Summaries can be compared when they use the same scoring policy, whichever release wrote them. v1.5.0 uses `minute-v4`. Summaries from earlier releases must be regenerated from the original evidence.
 - `deltas.dos_score` compares both runs without a baseline, even if either was analyzed with one. `incident_against_baseline` holds the score of run B measured against run A. New networks are only counted if run B was analyzed with `--baseline` pointing to run A.
 - Unparsed lines up to `--max-unparsed` (default 2% per log) are left out and reported in `comparison_notes`. Check them if they are numerous: 20 lines can be enough to trigger some signals.
 - `comparable` means the runs share the required evidence and scoring basis. `partial` reports independent changes only. `not_comparable` means no shared activity can be assessed. Review `comparison_notes` and `unassessable_signals` before interpreting `new_signals` or `resolved_signals`.
@@ -114,6 +128,7 @@ HTTP 408 alone can flag a timeout spike. Only a qualifying `AH01382` cluster mar
 
 - Common, combined and `vhost:port` access logs and Apache 2.2 and 2.4 error logs are supported. Other custom formats may reduce coverage. The configuration reader checks selected directives in the supplied file. It does not expand includes or model virtual hosts.
 - A fixed UTC offset cannot reconstruct daylight-saving transitions or correct clock drift. Account for server clock differences before combining evidence.
+- Damaged gzip data and corrupt capture records cannot be skipped, because nothing marks where the next good record starts. WebFX uses the part before the damage.
 - PCAP and PCAPNG captures provide packet counts, bytes and SYN rates for Ethernet, Linux cooked (`-i any`), raw IP and loopback links over IPv4 and IPv6. Wi-Fi, tunnels and encrypted traffic are not decoded. The SYN rate counts readable packets, so it is a minimum when others were unreadable. `syn_unclassified_pct` reports the unreadable share. When unreadable packets could hide a rate above the threshold, WebFX warns and `diff` does not compare the SYN signal.
 - `tcpdump -i any` can record a packet once per interface, for example on hosts with bridges or containers. That inflates packet and SYN counts.
 - `new_conn_rate_per_sec` is always `null`, because packet counts alone cannot establish new TCP connections.

@@ -1,6 +1,6 @@
 # webfx
 
-**Read-only Linux incident triage CLI · v1.4.2**
+**Read-only Linux incident triage CLI**
 
 WebFX helps you investigate possible denial-of-service (DoS) incidents on Apache servers. It reads logs, socket snapshots and packet captures, points to the minutes that matter, and shows what changed since normal traffic. It runs offline with the Python standard library.
 
@@ -18,7 +18,7 @@ cd webfx
 webfx -v
 ```
 
-To update, run `git pull && ./install.sh`. To remove it, run `./uninstall.sh`.
+The installer works offline with the packages above. If your `python3` does not come from the distribution, it may download setuptools. To update, run `git pull && ./install.sh`. To remove it, run `./uninstall.sh`.
 
 ## Try it with sample evidence
 
@@ -59,10 +59,10 @@ webfx import-stats --ss incident/ss.txt --pcap incident/capture.pcap --out incid
 
 | Evidence | Formats |
 | --- | --- |
-| Access log | Common, combined and Debian `vhost:port` formats, plain or `.gz` |
-| Error log | Apache 2.2 and 2.4, plain or `.gz` |
+| Access log | Common, combined and Debian `vhost:port` formats, plain or gzipped |
+| Error log | Apache 2.2 and 2.4, plain or gzipped |
 | Configuration | `Timeout` and `KeepAlive` settings in the file you supply. Includes are not followed |
-| Capture | PCAP and PCAPNG, IPv4 and IPv6, including `tcpdump -i any` |
+| Capture | PCAP and PCAPNG, plain or gzipped, IPv4 and IPv6, including `tcpdump -i any` |
 | Sockets | One `ss -s` snapshot |
 
 ## What it looks for
@@ -71,7 +71,7 @@ webfx import-stats --ss incident/ss.txt --pcap incident/capture.pcap --out incid
 - Traffic that looks automated: a change in paths, user agents, referers and source networks
 - One dominant source
 - Slow HTTP activity: HTTP 408 responses and `AH01382` timeouts
-- Server distress: 5xx responses, critical errors, `MaxRequestWorkers` reached
+- Server distress: 5xx responses, critical errors, `MaxRequestWorkers` reached or nearly reached
 - SYN and packet rates, and socket counts
 
 Apache logs `AH01382` only with `LogLevel reqtimeout:info` or a more verbose level.
@@ -83,8 +83,9 @@ Apache logs `AH01382` only with `LogLevel reqtimeout:info` or a more verbose lev
 | 0–39 | Low / baseline signal |
 | 40–69 | Moderate DoS signal |
 | 70–100 | Strong DoS signal |
+| N/A | Inconclusive or insufficient evidence |
 
-The score comes from the strongest single minute or snapshot. It is a priority, not a probability. Without a baseline, heavy traffic alone stays below 70. The report adds notes where a result is easy to misread. Check the evidence status and warnings before the score: `partial` means that something could not be read or compared.
+The score comes from the strongest single minute or snapshot. It is a priority, not a probability. Without a baseline, heavy traffic alone stays below 70. The report adds notes where a result is easy to misread. Check the evidence status and warnings before the score: `partial` means that something could not be read or compared. `inconclusive` means that the usable evidence looks quiet, but the part that could not be assessed may hold the attack.
 
 [Scoring and output reference](docs/scoring.md) explains every rule, JSON field, comparison status and limitation.
 
@@ -95,10 +96,13 @@ WebFX never writes to its inputs. It records the SHA-256 and size of each input 
 ## Development
 
 ```bash
-PYTHONPATH=src pytest tests/
+python3 -m pip install pytest ruff mypy
+pytest
+ruff check .
+mypy
 ```
 
-The scoring rules are frozen for the 1.4 series, so results from 1.4.x releases can be compared with each other.
+The version is set in `src/webfx/__init__.py`. Results can be compared when they share a scoring policy, which each report names. Change `POLICY` in `correlation.py` with every change to scoring or to the layout of `summary.json`.
 
 [Changelog](CHANGELOG.md) · [Releases](https://github.com/kurniawanpputra/webfx/releases) · [Issues](https://github.com/kurniawanpputra/webfx/issues) · [MIT License](LICENSE.md)
 

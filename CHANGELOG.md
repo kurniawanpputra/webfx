@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.5.0
+
+This release changes scoring. The policy is now `minute-v4`. **Analyze older evidence again before comparing it.** Import captures again too if you want damage in them to be detected.
+
+**Verdicts**
+
+- **No more "low" from half the evidence.** If a supplied log or capture is damaged, unreadable or lacks usable times, and the rest scores below 40, the verdict is `inconclusive` without a score. `withheld_score` keeps the number.
+- **Login names with spaces are parsed.** Such lines used to be skipped, which could hide a flood on a page with a login.
+- **Crawlers.** When most requests claim to be a known crawler, the report says so. The score is held at 69 unless volume grew tenfold or the server shows distress. A user agent can be faked, so check the addresses.
+- **`apache_near_capacity`** reports `AH10159`, when Apache comes close to `MaxRequestWorkers`.
+- **`Timeout 60`,** Apache's default, no longer adds points. Values above 60 do.
+- The report points out when no baseline was used.
+
+**Evidence**
+
+- Gzip is recognized by content, so a compressed log without `.gz` in its name is read correctly.
+- A damaged gzip log or capture, or a corrupt packet record, keeps everything before the damage and adds a warning instead of failing.
+- Captures are read as a stream, so memory use no longer depends on their size.
+
+**Compatibility**
+
+- Runs can be compared when they share a scoring policy, whichever release wrote them.
+- v1.1.2 summaries are no longer supported.
+
+**Maintenance**
+
+- `install.sh` builds from a clean copy, no longer leaves files in the checkout, and downloads setuptools if the installed one does not suit the installed Python.
+- `cli.py` is split into `cli`, `compare`, `evidence`, `files`, `report` and `runs`.
+- The version is set only in `src/webfx/__init__.py`. GitHub also runs Ruff, mypy, ShellCheck and the installer.
+
 ## 1.4.2
 
 Scoring is unchanged, and results from earlier 1.4.x releases can be used as they are.

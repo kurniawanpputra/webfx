@@ -51,6 +51,9 @@ def test_status(tmp_path, files, status):
     if status == "insufficient_evidence":
         assert data["correlation"]["dos_score"] is None
         assert "N/A" in report and "baseline signal" not in report
+    elif files.get("access") == "bad":
+        assert data["correlation"]["verdict"] == "inconclusive"
+        assert data["correlation"]["withheld_score"] == 0 and "baseline signal" not in report
     else:
         assert isinstance(data["correlation"]["dos_score"], int)
 
@@ -194,13 +197,16 @@ def test_unzoned_logs_and_explicit_zones_raise_no_conflict(tmp_path):
     assert data["data_quality"]["warnings"] == []
 
 
-@pytest.mark.parametrize("version,code", [("1.4.0", 0), ("1.4.1", 0), ("1.3.0", 1), ("1.5.0", 1)])
-def test_only_releases_with_the_same_scoring_are_accepted(tmp_path, version, code):
+@pytest.mark.parametrize("version,policy,code", [
+    ("1.5.0", "minute-v4", 0), ("1.5.9", "minute-v4", 0), ("1.4.2", "minute-v3", 1), ("1.5.0", "minute-v5", 1),
+])
+def test_only_runs_with_the_same_scoring_are_accepted(tmp_path, version, policy, code):
     a, b = tmp_path / "a", tmp_path / "b"
     analyze_text(a, access=traffic(5))
     data = analyze_text(b, "--baseline", a, access=traffic(100))
     for root, summary in ((b, data), (a, json.loads((a / "summary.json").read_text()))):
         summary["version"] = version
+        summary["correlation"]["policy"] = policy
         del summary["reading_notes"]
         (root / "summary.json").write_text(json.dumps(summary))
     assert main(["diff", "--run-a", str(a), "--run-b", str(b)]) == code

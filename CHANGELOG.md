@@ -60,3 +60,7 @@ No CLI commands, arguments or scoring thresholds changed in this maintenance rel
 - Reject malformed or empty `ss -s` snapshots and nonpositive `--top-n` values. Read supported Apache directives regardless of case. Compare the 60% concentration threshold using exact counts.
 
 The three commands remain unchanged. The optional `--log-timezone` argument was introduced in v1.2.0. Use the correct server offset when aligning unzoned log timestamps.
+
+## Earlier versions
+
+Versions 1.0.0 to 1.1.2 are not described here. See the [releases page](https://github.com/kurniawanpputra/webfx/releases) or the Git tags.
